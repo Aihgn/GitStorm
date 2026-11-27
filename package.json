@@ -2,7 +2,7 @@
   "name": "git-storm",
   "displayName": "Git Storm",
   "description": "PhpStorm-style Git for VS Code: commit graph, branch manager, stashes, inline blame, file history. Free.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "Panterosa",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -136,6 +136,22 @@
         "category": "Git Storm"
       },
       {
+        "command": "gitstorm.showCommitChanges",
+        "title": "Show Commit Changes",
+        "category": "Git Storm"
+      },
+      {
+        "command": "gitstorm.copyCommitHash",
+        "title": "Copy Commit Hash",
+        "category": "Git Storm"
+      },
+      {
+        "command": "gitstorm.showReflog",
+        "title": "Show Git Reflog (Recover Commits)",
+        "category": "Git Storm",
+        "icon": "$(history)"
+      },
+      {
         "command": "gitstorm.refreshHistory",
         "title": "Refresh",
         "category": "Git Storm",
@@ -264,6 +280,14 @@
         },
         {
           "command": "gitstorm.revealCommit",
+          "when": "false"
+        },
+        {
+          "command": "gitstorm.showCommitChanges",
+          "when": "false"
+        },
+        {
+          "command": "gitstorm.copyCommitHash",
           "when": "false"
         },
         {

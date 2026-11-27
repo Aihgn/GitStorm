@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
-import { BlameInfo, Git } from './git';
+import { BlameInfo, Git, isAbortError } from './git';
+import { blameFileCache, BlameCacheEntry, getRepoGeneration } from './cache';
+import { repoChanged } from './events';
 import { annotationText, blameHeat } from './format';
 
 /**
@@ -19,6 +21,7 @@ export class BlameAnnotations implements vscode.Disposable {
     });
     /** Documents currently annotated, by URI string. */
     private on = new Set<string>();
+    private inflight = new Map<string, AbortController>();
     private disposables: vscode.Disposable[] = [];
 
     private _onDidToggle = new vscode.EventEmitter<vscode.TextDocument>();
@@ -34,6 +37,7 @@ export class BlameAnnotations implements vscode.Disposable {
             // Re-blame after a save; between saves VS Code shifts the existing
             // decorations along with the edits, which is close enough.
             vscode.workspace.onDidSaveTextDocument(doc => {
+                blameFileCache.delete(doc.uri.fsPath);
                 const editor = vscode.window.visibleTextEditors.find(e => e.document === doc);
                 if (editor && this.on.has(doc.uri.toString())) { void this.apply(editor); }
             }),
@@ -42,8 +46,26 @@ export class BlameAnnotations implements vscode.Disposable {
                     if (this.on.has(editor.document.uri.toString())) { void this.apply(editor); }
                 }
             }),
-            vscode.workspace.onDidCloseTextDocument(doc => this.on.delete(doc.uri.toString()))
+            repoChanged.event(() => {
+                for (const editor of vscode.window.visibleTextEditors) {
+                    if (this.on.has(editor.document.uri.toString())) { void this.apply(editor); }
+                }
+            }),
+            vscode.workspace.onDidCloseTextDocument(doc => {
+                const key = doc.uri.toString();
+                this.on.delete(key);
+                this.abortFor(key);
+                if (doc.uri.scheme === 'file') { blameFileCache.delete(doc.uri.fsPath); }
+            })
         );
+    }
+
+    private abortFor(key: string): void {
+        const ctrl = this.inflight.get(key);
+        if (ctrl) {
+            ctrl.abort();
+            this.inflight.delete(key);
+        }
     }
 
     async toggle(editor: vscode.TextEditor | undefined): Promise<void> {
@@ -54,6 +76,7 @@ export class BlameAnnotations implements vscode.Disposable {
         const key = editor.document.uri.toString();
         if (this.on.has(key)) {
             this.on.delete(key);
+            this.abortFor(key);
             editor.setDecorations(this.decoration, []);
             this._onDidToggle.fire(editor.document);
             return;
@@ -64,30 +87,57 @@ export class BlameAnnotations implements vscode.Disposable {
     }
 
     private async apply(editor: vscode.TextEditor): Promise<void> {
+        const doc = editor.document;
+        const key = doc.uri.toString();
+
         // Giving up has to be announced too, or inline blame stays suppressed
         // for a file that ended up with no annotations.
         const giveUp = (message: string) => {
-            this.on.delete(editor.document.uri.toString());
+            this.on.delete(key);
             editor.setDecorations(this.decoration, []);
-            this._onDidToggle.fire(editor.document);
+            this._onDidToggle.fire(doc);
             vscode.window.showWarningMessage(message);
         };
 
-        const root = await Git.repoRootFor(editor.document.uri.fsPath);
-        if (!root) {
-            giveUp('Git Storm: this file is not in a git repository.');
-            return;
+        this.abortFor(key);
+
+        let blame: BlameInfo[] | undefined;
+        const generation = getRepoGeneration();
+        if (!doc.isDirty) {
+            const cached = blameFileCache.get(doc.uri.fsPath) as BlameCacheEntry<BlameInfo> | undefined;
+            if (cached && cached.version === doc.version && cached.generation === generation) {
+                blame = cached.lines;
+            }
         }
-        let blame: BlameInfo[];
-        try {
-            const git = new Git(root);
-            blame = await git.blameFile(
-                editor.document.uri.fsPath,
-                editor.document.isDirty ? editor.document.getText() : undefined
-            );
-        } catch (e) {
-            giveUp(`Git Storm: cannot annotate this file — ${(e as Error).message.split('\n')[0]}`);
-            return;
+
+        if (!blame) {
+            const ctrl = new AbortController();
+            this.inflight.set(key, ctrl);
+            try {
+                const root = await Git.repoRootFor(doc.uri.fsPath);
+                if (ctrl.signal.aborted || !this.on.has(key)) { return; }
+                if (!root) {
+                    giveUp('Git Storm: this file is not in a git repository.');
+                    return;
+                }
+                const git = Git.forRoot(root);
+                const version = doc.version;
+                blame = await git.blameFile(
+                    doc.uri.fsPath,
+                    doc.isDirty ? doc.getText() : undefined,
+                    ctrl.signal
+                );
+                if (ctrl.signal.aborted || !this.on.has(key)) { return; }
+                if (!doc.isDirty) {
+                    blameFileCache.set(doc.uri.fsPath, { version, generation, lines: blame });
+                }
+            } catch (e) {
+                if (isAbortError(e)) { return; }
+                giveUp(`Git Storm: cannot annotate this file — ${(e as Error).message.split('\n')[0]}`);
+                return;
+            } finally {
+                if (this.inflight.get(key) === ctrl) { this.inflight.delete(key); }
+            }
         }
 
         // Uncommitted work is newer than any commit, so it sits outside the age
@@ -95,28 +145,45 @@ export class BlameAnnotations implements vscode.Disposable {
         const uncommitted = new vscode.ThemeColor('gitDecoration.modifiedResourceForeground');
         const band = blameHeat(blame);
 
+        // Deduplicate text + MarkdownString hover objects per unique commit hash
+        // instead of allocating thousands of identical strings/Date formats.
+        const textCache = new Map<string, string>();
+        const hoverCache = new Map<string, vscode.MarkdownString>();
+
         const decorations: vscode.DecorationOptions[] = [];
-        for (let line = 0; line < editor.document.lineCount; line++) {
+        for (let line = 0; line < doc.lineCount; line++) {
             const info = blame[line];
             if (!info) { continue; }
+            let contentText = textCache.get(info.hash);
+            if (contentText === undefined) {
+                contentText = annotationText(info);
+                textCache.set(info.hash, contentText);
+            }
+            let hoverMsg = hoverCache.get(info.hash);
+            if (hoverMsg === undefined) {
+                hoverMsg = hover(info);
+                hoverCache.set(info.hash, hoverMsg);
+            }
             decorations.push({
                 range: new vscode.Range(line, 0, line, 0),
                 renderOptions: {
                     before: {
-                        contentText: annotationText(info),
+                        contentText,
                         // The band carries recency, so the text keeps the theme
                         // colour set on the decoration type and stays readable.
                         color: info.isUncommitted ? uncommitted : undefined,
                         backgroundColor: band[line]
                     }
                 },
-                hoverMessage: hover(info)
+                hoverMessage: hoverMsg
             });
         }
         editor.setDecorations(this.decoration, decorations);
     }
 
     dispose(): void {
+        for (const ctrl of this.inflight.values()) { ctrl.abort(); }
+        this.inflight.clear();
         this.decoration.dispose();
         this._onDidToggle.dispose();
         this.disposables.forEach(d => d.dispose());
@@ -138,7 +205,9 @@ function hover(info: BlameInfo): vscode.MarkdownString {
         `**Date:** ${new Date(info.date * 1000).toLocaleString()}\n\n` +
         `**Commit:** \`${info.hash.substring(0, 8)}\`\n\n` +
         `---\n\n` +
-        `[$(git-commit) Show in Commit Graph](command:gitstorm.revealCommit?${args})`
+        `[$(git-commit) Show in Graph](command:gitstorm.revealCommit?${args}) &nbsp;·&nbsp; ` +
+        `[$(diff) Show Changes](command:gitstorm.showCommitChanges?${args}) &nbsp;·&nbsp; ` +
+        `[$(copy) Copy Hash](command:gitstorm.copyCommitHash?${args})`
     );
     return md;
 }

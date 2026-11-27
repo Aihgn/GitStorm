@@ -2,15 +2,17 @@
 
 import { BlameInfo } from './git';
 
+const TIME_UNITS: readonly [number, string][] = [
+    [60, 'minute'], [24, 'hour'], [30, 'day'], [12, 'month'], [Infinity, 'year']
+];
+
 export function timeAgo(unixSeconds: number): string {
     const s = Math.floor(Date.now() / 1000) - unixSeconds;
     if (s < 60) { return 'just now'; }
-    const units: [number, string][] = [
-        [60, 'minute'], [24, 'hour'], [30, 'day'], [12, 'month'], [Infinity, 'year']
-    ];
     let value = Math.floor(s / 60);
     let name = 'minute';
-    for (const [div, unit] of units) {
+    for (let i = 0; i < TIME_UNITS.length; i++) {
+        const [div, unit] = TIME_UNITS[i];
         name = unit;
         if (value < div) { break; }
         value = Math.floor(value / div);
@@ -18,7 +20,7 @@ export function timeAgo(unixSeconds: number): string {
     return `${value} ${name}${value === 1 ? '' : 's'} ago`;
 }
 
-const NBSP = ' ';
+const NBSP = '\u00a0';
 
 /** Pad to `width` with non-breaking spaces; plain spaces collapse in decorations. */
 function pad(text: string, width: number): string {
@@ -30,16 +32,16 @@ function isoDate(unixSeconds: number): string {
     return new Date(unixSeconds * 1000).toISOString().substring(0, 10);
 }
 
+const UNCOMMITTED_COL = NBSP + pad('You', 14) + pad('uncommitted', 11) + NBSP;
+
 /**
  * One fixed-width blame column (author + date), so the code after it stays
  * aligned. Padded on both sides because blameHeat tints the column's
  * background, and text flush against the edge of that band looks cramped.
  */
 export function annotationText(blame: BlameInfo): string {
-    const body = blame.isUncommitted
-        ? pad('You', 14) + pad('uncommitted', 11)
-        : pad(blame.author, 14) + pad(isoDate(blame.date), 11);
-    return NBSP + body + NBSP;
+    if (blame.isUncommitted) { return UNCOMMITTED_COL; }
+    return NBSP + pad(blame.author, 14) + pad(isoDate(blame.date), 11) + NBSP;
 }
 
 type Rgb = readonly [number, number, number];
@@ -60,8 +62,11 @@ const OLDEST: Rgb = [122, 74, 96];
  */
 const BAND_ALPHA = 0.35;
 
-function mix(from: Rgb, to: Rgb, t: number): Rgb {
-    return [0, 1, 2].map(i => Math.round(from[i] + (to[i] - from[i]) * t)) as unknown as Rgb;
+function mixRgba(from: Rgb, to: Rgb, t: number): string {
+    const r = Math.round(from[0] + (to[0] - from[0]) * t);
+    const g = Math.round(from[1] + (to[1] - from[1]) * t);
+    const b = Math.round(from[2] + (to[2] - from[2]) * t);
+    return `rgba(${r}, ${g}, ${b}, ${BAND_ALPHA})`;
 }
 
 /**
@@ -75,23 +80,31 @@ function mix(from: Rgb, to: Rgb, t: number): Rgb {
  */
 export function blameHeat(blames: (BlameInfo | undefined)[]): (string | undefined)[] {
     const dateOf = new Map<string, number>();
-    for (const b of blames) {
-        if (b && !b.isUncommitted) { dateOf.set(b.hash, b.date); }
+    for (let i = 0; i < blames.length; i++) {
+        const b = blames[i];
+        if (b && !b.isUncommitted && !dateOf.has(b.hash)) {
+            dateOf.set(b.hash, b.date);
+        }
     }
-    const rank = new Map(
-        [...dateOf.entries()]
-            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-            .map(([hash], i) => [hash, i] as const)
-    );
-    // One distinct commit is the newest one, so it should not come out grey.
-    const oldest = Math.max(rank.size - 1, 1);
 
-    return blames.map(b => {
-        if (!b || b.isUncommitted) { return undefined; }
-        const age = (rank.get(b.hash) ?? 0) / oldest;
-        const [r, g, bl] = age <= 0.5
-            ? mix(NEWEST, MIDDLE, age * 2)
-            : mix(MIDDLE, OLDEST, (age - 0.5) * 2);
-        return `rgba(${r}, ${g}, ${bl}, ${BAND_ALPHA})`;
-    });
+    const sorted = [...dateOf.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    // One distinct commit is the newest one, so it should not come out grey.
+    const oldest = Math.max(sorted.length - 1, 1);
+
+    // Precompute one rgba string per unique commit hash instead of per line.
+    const colorOf = new Map<string, string>();
+    for (let i = 0; i < sorted.length; i++) {
+        const age = i / oldest;
+        colorOf.set(
+            sorted[i][0],
+            age <= 0.5 ? mixRgba(NEWEST, MIDDLE, age * 2) : mixRgba(MIDDLE, OLDEST, (age - 0.5) * 2)
+        );
+    }
+
+    const out = new Array<string | undefined>(blames.length);
+    for (let i = 0; i < blames.length; i++) {
+        const b = blames[i];
+        out[i] = (!b || b.isUncommitted) ? undefined : colorOf.get(b.hash);
+    }
+    return out;
 }

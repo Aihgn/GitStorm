@@ -82,21 +82,33 @@ A coloured lane graph across every branch, tag and remote.
 </p>
 
 
-- **Loads instantly on big repositories.** Commits arrive a page at a time and
-  the next page loads as you scroll, so a 50 000-commit repo opens in
-  milliseconds rather than freezing for seconds.
-- **Filter** by message, author or hash as you type; scope the graph to one ref
-  with the dropdown.
+- **Loads instantly and stays lightweight on big repositories.** Virtual
+  scrolling keeps DOM nodes constant even across 50 000+ commits, while pages
+  stream in on scroll.
+- **Instant filter & full-history search** — type to filter loaded commits, or
+  press <kbd>Enter</kbd> to search the entire repository by commit message
+  (`--grep`), author (`--author`), code changes (`-S`), file path, or hash.
+  Toggle **1st parent** (`--first-parent`) for a clean mainline view, or click
+  **HEAD** to jump back to `HEAD` anytime.
+- **Full keyboard navigation** — <kbd>↑</kbd>/<kbd>↓</kbd>,
+  <kbd>Shift</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd>, <kbd>PageUp</kbd>/<kbd>PageDown</kbd>,
+  <kbd>Home</kbd>/<kbd>End</kbd>, <kbd>Enter</kbd> to diff,
+  <kbd>Ctrl</kbd>+<kbd>F</kbd> to search, <kbd>Ctrl</kbd>+<kbd>C</kbd> to copy
+  hash, <kbd>Esc</kbd> to clear.
 - **Commit details beside the graph** — full message, author, committer,
-  clickable parents, and the changed files. Two splitters let you size the log,
-  the message and the file list independently.
+  clickable parents, and changed files with `+add / -del` line stats. Two
+  splitters let you size the log, the message and the file list independently.
 - **Right-click a commit**: show changes, compare with the working tree,
   checkout, branch or tag from here, edit the commit message, cherry-pick,
   revert, drop, reset (soft / mixed / hard), copy hash or message.
 - **Right-click a changed file**: open the diff, open the file in the editor,
-  open the revision, show its history, copy its path.
+  open the revision, restore the file to that revision, show its history, copy
+  its path.
 - **Select several commits** — <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+click to add,
-  <kbd>Shift</kbd>+click for a range — then squash or drop them together.
+  <kbd>Shift</kbd>+click for a range — then **compare any 2 selected commits**,
+  squash them into one, or drop them together.
+- **Git Reflog recovery** — open **Reflog…** from the toolbar or Command Palette
+  to inspect or recover commits after a hard reset, drop, or rebase.
 - Double-click a commit to open everything it changed in one multi-file diff.
 - Prefer a full tab? **`Git Storm: Open Commit Graph in an Editor Tab`**.
 
@@ -123,7 +135,8 @@ ref scopes the graph to it.
   straight to that commit in the graph. That is the whole point: trace a line
   back to the change that caused it.
 - **Inline blame** — author, relative time and subject at the end of the line
-  your cursor is on, including on unsaved edits.
+  your cursor is on (cached per file for zero-latency cursor movement), with a
+  rich hover card to jump to the graph, open commit changes, or copy the hash.
 
 <p align="center">
   <img src="docs/demo-blame.png" alt="Blame annotations in the editor gutter with a commit hover card" width="960">

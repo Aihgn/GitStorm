@@ -22,7 +22,7 @@ body {
     flex-wrap: wrap;
     flex: none;
     align-items: center;
-    gap: 6px 8px;
+    gap: 5px 6px;
     padding: 6px 10px;
     border-bottom: 1px solid var(--vscode-panel-border);
 }
@@ -30,7 +30,7 @@ body {
 #toolbar button {
     display: flex;
     align-items: center;
-    padding: 3px 9px;
+    padding: 3px 8px;
     color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
     background: var(--vscode-button-secondaryBackground, transparent);
     border: 1px solid var(--vscode-panel-border);
@@ -44,10 +44,16 @@ body {
     background: var(--vscode-toolbar-hoverBackground);
 }
 
+#toolbar button.active {
+    background: var(--vscode-button-background);
+    color: var(--vscode-button-foreground);
+    border-color: var(--vscode-focusBorder);
+}
+
 #filter {
-    flex: 1 1 160px;
+    flex: 1 1 150px;
     min-width: 110px;
-    max-width: 280px;
+    max-width: 260px;
     padding: 3px 8px;
     color: var(--vscode-input-foreground);
     background: var(--vscode-input-background);
@@ -60,8 +66,8 @@ body {
     border-color: var(--vscode-focusBorder);
 }
 
-#scope {
-    max-width: 200px;
+#scope, #searchMode {
+    max-width: 180px;
     padding: 3px 6px;
     color: var(--vscode-dropdown-foreground);
     background: var(--vscode-dropdown-background);
@@ -69,6 +75,22 @@ body {
     border-radius: 3px;
     font-family: inherit;
     font-size: 12px;
+}
+
+.toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--vscode-descriptionForeground);
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+
+.toggle input {
+    margin: 0;
+    cursor: pointer;
 }
 
 .spacer {
@@ -107,9 +129,24 @@ body {
     overflow: auto;
     min-width: 0;
     min-height: 0;
+    outline: none;
     /* Row columns respond to the log's own width, not the window's — the
        details pane takes a slice of the viewport that a media query cannot see. */
     container-type: inline-size;
+}
+
+#viewport {
+    position: relative;
+    width: 100%;
+    min-height: 0;
+}
+
+#rows {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    will-change: transform;
 }
 
 /* The subject is the only column worth keeping when the log is narrow. */
@@ -131,10 +168,15 @@ body {
     height: 26px;
     cursor: pointer;
     white-space: nowrap;
+    contain: layout style;
 }
 
 .row:hover {
     background: var(--vscode-list-hoverBackground);
+}
+
+.row.head-row .subject {
+    font-weight: 600;
 }
 
 .row.selected {
@@ -364,6 +406,8 @@ body {
 }
 
 .fpath {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     /* Truncate paths at the front, where the uninteresting directories are. */
@@ -374,6 +418,21 @@ body {
 /* Commit subjects in the multi-selection list are not paths; truncate at the end. */
 .fpath.ltr {
     direction: ltr;
+}
+
+.stat {
+    flex: none;
+    margin-left: 6px;
+    font-family: var(--vscode-editor-font-family);
+    font-size: 11px;
+}
+
+.stat-add {
+    color: var(--vscode-gitDecoration-addedResourceForeground, #6cc24a);
+}
+
+.stat-del {
+    color: var(--vscode-gitDecoration-deletedResourceForeground, #e05252);
 }
 
 .meta p {

@@ -4,6 +4,7 @@ import * as path from 'path';
 import { ChangedFile, Git, Ref, Stash } from './git';
 import { toGitUri } from './gitfs';
 import { run } from './events';
+import { timeAgo } from './format';
 
 /** Modal yes/no. Returns true only on an explicit confirmation. */
 async function confirm(message: string, detail: string, confirmLabel: string): Promise<boolean> {
@@ -48,6 +49,27 @@ export async function openCommitChanges(git: Git, hash: string): Promise<void> {
         toGitUri(git.repoRoot, hash, f.path)
     ]);
     await vscode.commands.executeCommand('vscode.changes', `Commit ${hash.substring(0, 8)}`, changes);
+}
+
+/** Multi-file diff comparing two arbitrary commits (`olderHash` -> `newerHash`). */
+export async function compareCommits(git: Git, olderHash: string, newerHash: string): Promise<void> {
+    const files = await git.diffCommits(olderHash, newerHash);
+    if (files.length === 0) {
+        vscode.window.showInformationMessage(
+            `No file differences between ${olderHash.substring(0, 8)} and ${newerHash.substring(0, 8)}.`
+        );
+        return;
+    }
+    const changes = files.map(f => [
+        vscode.Uri.file(path.join(git.repoRoot, f.path)),
+        toGitUri(git.repoRoot, olderHash, f.oldPath ?? f.path),
+        toGitUri(git.repoRoot, newerHash, f.path)
+    ]);
+    await vscode.commands.executeCommand(
+        'vscode.changes',
+        `${olderHash.substring(0, 8)} ↔ ${newerHash.substring(0, 8)}`,
+        changes
+    );
 }
 
 /** Multi-file diff of a commit against the files on disk right now. */
@@ -106,6 +128,20 @@ export async function openFileAtCommit(git: Git, hash: string, file: ChangedFile
         toGitUri(git.repoRoot, rev, file.oldPath ?? file.path)
     );
     await vscode.window.showTextDocument(doc, { preview: false });
+}
+
+/** Restore a single file in the working tree to its content at `hash` (or `${hash}^` if deleted). */
+export async function restoreFile(git: Git, hash: string, file: ChangedFile): Promise<void> {
+    const isDeleted = file.status === 'D';
+    const rev = isDeleted ? `${hash}^` : hash;
+    const relPath = isDeleted ? (file.oldPath ?? file.path) : file.path;
+    const ok = await confirm(
+        `Restore "${relPath}" to ${rev.substring(0, 9)}?`,
+        'This overwrites the file in your working tree and stages the restored content.',
+        'Restore File'
+    );
+    if (!ok) { return; }
+    await run(`Restore ${path.basename(relPath)}`, () => git.restoreFileAt(rev, relPath));
 }
 
 export async function copyPath(git: Git, file: ChangedFile): Promise<void> {
@@ -181,6 +217,52 @@ export async function copyHashes(hashes: string[]): Promise<void> {
     vscode.window.setStatusBarMessage(`Copied ${hashes.length} hashes`, 2000);
 }
 
+/** Browse git reflog to inspect or recover commits lost to reset/drop/rebase. */
+export async function showReflog(git: Git): Promise<void> {
+    const entries = await git.reflog(60);
+    if (entries.length === 0) {
+        vscode.window.showInformationMessage('Git Storm: reflog is empty.');
+        return;
+    }
+    const picked = await vscode.window.showQuickPick(
+        entries.map(e => ({
+            label: `$(history) ${e.selector}  ${e.shortHash}`,
+            description: timeAgo(e.date),
+            detail: e.subject,
+            entry: e
+        })),
+        { placeHolder: 'Select a reflog entry to inspect or recover', matchOnDetail: true }
+    );
+    if (!picked) { return; }
+
+    const { hash, shortHash, selector } = picked.entry;
+    const action = await vscode.window.showQuickPick(
+        [
+            { label: '$(git-branch) Create Recovery Branch from Here…', id: 'branch' },
+            { label: '$(diff) Show Commit Changes', id: 'changes' },
+            { label: '$(git-commit) Show in Commit Graph', id: 'reveal' },
+            { label: '$(debug-disconnect) Checkout Commit (detached)', id: 'checkout' },
+            { label: '$(discard) Reset Branch Here — Mixed', id: 'resetMixed' },
+            { label: '$(warning) Reset Branch Here — Hard', id: 'resetHard' },
+            { label: '$(copy) Copy Hash', id: 'copy' }
+        ],
+        { placeHolder: `${selector} (${shortHash})` }
+    );
+    if (!action) { return; }
+
+    switch (action.id) {
+        case 'branch': return branchFrom(git, hash);
+        case 'changes': return openCommitChanges(git, hash);
+        case 'reveal':
+            await vscode.commands.executeCommand('gitstorm.revealCommit', hash);
+            return;
+        case 'checkout': await checkoutCommit(git, hash); return;
+        case 'resetMixed': return reset(git, hash, 'mixed');
+        case 'resetHard': return reset(git, hash, 'hard');
+        case 'copy': return copyHash(hash);
+    }
+}
+
 // ------------------------------------------------------------ rewriting history
 
 /**
@@ -189,20 +271,23 @@ export async function copyHashes(hashes: string[]): Promise<void> {
  * branch name, or undefined after telling the user what is in the way.
  */
 async function readyToRewrite(git: Git, hashes: string[]): Promise<string | undefined> {
-    const branch = await git.currentBranch();
+    const [branch, clean, ancestors] = await Promise.all([
+        git.currentBranch(),
+        git.isClean(),
+        Promise.all(hashes.map(h => git.isAncestor(h, 'HEAD')))
+    ]);
     if (!branch) {
         vscode.window.showWarningMessage('HEAD is detached. Check out a branch before rewriting history.');
         return undefined;
     }
-    for (const hash of hashes) {
-        if (!(await git.isAncestor(hash, 'HEAD'))) {
-            vscode.window.showWarningMessage(
-                `${hash.substring(0, 8)} is not on "${branch}". Check out the branch that contains it first.`
-            );
-            return undefined;
-        }
+    const nonAncestorIdx = ancestors.findIndex(ok => !ok);
+    if (nonAncestorIdx >= 0) {
+        vscode.window.showWarningMessage(
+            `${hashes[nonAncestorIdx].substring(0, 8)} is not on "${branch}". Check out the branch that contains it first.`
+        );
+        return undefined;
     }
-    if (!(await git.isClean())) {
+    if (!clean) {
         vscode.window.showWarningMessage(
             'You have uncommitted changes. Commit or stash them before rewriting history.'
         );
@@ -252,12 +337,13 @@ export async function drop(git: Git, hashes: string[]): Promise<void> {
     const branch = await readyToRewrite(git, hashes);
     if (!branch) { return; }
 
-    const details = await Promise.all(hashes.map(h => git.commitDetail(h)));
+    const subjects = await git.commitSubjects(hashes);
+    const list = hashes.map(h => `• ${subjects.get(h) ?? h.substring(0, 8)}`).join('\n');
     const ok = await confirm(
         hashes.length === 1
             ? `Drop commit ${hashes[0].substring(0, 8)}?`
             : `Drop ${hashes.length} commits?`,
-        `${details.map(d => `• ${d.subject}`).join('\n')}\n\n` +
+        `${list}\n\n` +
         `Their changes are removed from "${branch}" completely — this is not a revert, ` +
         `nothing records that they existed. Every commit after them is rewritten, so ` +
         `anything already pushed would need a force-push.`,
@@ -281,21 +367,23 @@ export async function squash(git: Git, hashes: string[]): Promise<void> {
     const branch = await readyToRewrite(git, hashes);
     if (!branch) { return; }
 
-    const details = await Promise.all(hashes.map(h => git.commitDetail(h)));
-    const oldest = details[details.length - 1];
+    const subjects = await git.commitSubjects(hashes);
+    const oldestHash = hashes[hashes.length - 1];
+    const oldestSubject = subjects.get(oldestHash) ?? '';
 
     const subject = await vscode.window.showInputBox({
         prompt: `Message for the ${hashes.length} squashed commits`,
-        value: oldest.subject,
+        value: oldestSubject,
         validateInput: v => (v.trim() ? undefined : 'The message cannot be empty.')
     });
     if (subject === undefined) { return; }
 
     // Warn after the message is written, matching reword: no point warning about
     // an edit the user then abandons at the input box.
+    const list = hashes.map(h => `• ${subjects.get(h) ?? h.substring(0, 8)}`).join('\n');
     const ok = await confirm(
         `Squash ${hashes.length} commits into one?`,
-        `${details.map(d => `• ${d.subject}`).join('\n')}\n\nThis rewrites them and every commit after them on "${branch}", so their hashes change. Anything already pushed would need a force-push.`,
+        `${list}\n\nThis rewrites them and every commit after them on "${branch}", so their hashes change. Anything already pushed would need a force-push.`,
         `Squash ${hashes.length} commits`
     );
     if (!ok) { return; }

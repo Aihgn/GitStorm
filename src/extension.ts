@@ -1,12 +1,13 @@
 import * as vscode from 'vscode';
 import { Git } from './git';
+import { clearAllCaches } from './cache';
 import { GitContentProvider, SCHEME } from './gitfs';
 import { InlineBlame } from './blame';
 import { BlameAnnotations } from './annotate';
 import { GraphPanel, GraphViewProvider } from './graph';
 import { FileHistoryProvider, diffRevision } from './history';
 import { Node, RepoProvider } from './repo';
-import { repoChanged } from './events';
+import { disposeEvents, scheduleRepoChanged } from './events';
 import * as actions from './actions';
 
 /** Repo for the active editor, falling back to the first workspace folder. */
@@ -25,7 +26,7 @@ async function resolveGit(quiet = false): Promise<Git | undefined> {
         if (!quiet) { vscode.window.showWarningMessage('Git Storm: not a git repository.'); }
         return undefined;
     }
-    return new Git(root);
+    return Git.forRoot(root);
 }
 
 /** Refresh the views when refs change outside the extension (terminal, other tools). */
@@ -34,7 +35,7 @@ function watchRefs(context: vscode.ExtensionContext): void {
         const watcher = vscode.workspace.createFileSystemWatcher(
             new vscode.RelativePattern(folder, '.git/{HEAD,ORIG_HEAD,refs/**,packed-refs}')
         );
-        const fire = () => repoChanged.fire();
+        const fire = () => scheduleRepoChanged(250);
         watcher.onDidChange(fire);
         watcher.onDidCreate(fire);
         watcher.onDidDelete(fire);
@@ -60,6 +61,11 @@ export function activate(context: vscode.ExtensionContext): void {
     const repo = new RepoProvider(() => resolveGit(true));
     const graph = new GraphViewProvider(context.extensionPath, () => resolveGit(true));
 
+    const historyView = vscode.window.createTreeView('gitstorm.history', {
+        treeDataProvider: history
+    });
+    history.setVisible(historyView.visible);
+
     /**
      * Wrap a command that needs a repo. `node` is absent when the command comes
      * from a view title button or the command palette rather than a tree item.
@@ -72,10 +78,14 @@ export function activate(context: vscode.ExtensionContext): void {
     context.subscriptions.push(
         blame,
         annotations,
+        repo,
+        history,
+        historyView,
+        historyView.onDidChangeVisibility(e => history.setVisible(e.visible)),
+        vscode.workspace.onDidChangeWorkspaceFolders(() => Git.clearRepoRootCache()),
         createStatusBarToggle(),
         vscode.workspace.registerTextDocumentContentProvider(SCHEME, new GitContentProvider()),
         vscode.window.registerTreeDataProvider('gitstorm.repo', repo),
-        vscode.window.registerTreeDataProvider('gitstorm.history', history),
 
         // ------------------------------------------------------------- graph
         vscode.window.registerWebviewViewProvider(GraphViewProvider.viewId, graph, {
@@ -98,11 +108,18 @@ export function activate(context: vscode.ExtensionContext): void {
             )),
 
         vscode.commands.registerCommand('gitstorm.revealCommit', (hash: string) => graph.reveal(hash)),
+        vscode.commands.registerCommand('gitstorm.showCommitChanges', async (hash: string) => {
+            const git = await resolveGit();
+            if (git && hash) { await actions.openCommitChanges(git, hash); }
+        }),
+        vscode.commands.registerCommand('gitstorm.copyCommitHash', (hash: string) =>
+            hash ? actions.copyHash(hash) : undefined),
+        vscode.commands.registerCommand('gitstorm.showReflog', withGit(git => actions.showReflog(git))),
 
         // -------------------------------------------------------- annotations
         vscode.commands.registerCommand('gitstorm.toggleBlame', () => blame.toggle()),
-        vscode.commands.registerCommand('gitstorm.toggleAnnotate', (context?: { uri?: vscode.Uri } | vscode.Uri) => {
-            const uri = (context && typeof context === 'object' && 'uri' in context ? context.uri : (context instanceof vscode.Uri ? context : undefined))
+        vscode.commands.registerCommand('gitstorm.toggleAnnotate', (ctx?: { uri?: vscode.Uri } | vscode.Uri) => {
+            const uri = (ctx && typeof ctx === 'object' && 'uri' in ctx ? ctx.uri : (ctx instanceof vscode.Uri ? ctx : undefined))
                 ?? vscode.window.activeTextEditor?.document.uri;
             const editor = uri
                 ? vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === uri.toString()) ?? vscode.window.activeTextEditor
@@ -152,4 +169,7 @@ export function activate(context: vscode.ExtensionContext): void {
     watchRefs(context);
 }
 
-export function deactivate(): void {}
+export function deactivate(): void {
+    clearAllCaches();
+    disposeEvents();
+}

@@ -1,5 +1,6 @@
 ﻿import * as vscode from 'vscode';
 import { Git, Ref, Stash } from './git';
+import { getRepoGeneration } from './cache';
 import { repoChanged } from './events';
 import { timeAgo } from './format';
 
@@ -24,15 +25,22 @@ const GROUPS: { id: Group; label: string; icon: string }[] = [
     { id: 'stashes', label: 'Stashes', icon: 'archive' }
 ];
 
-export class RepoProvider implements vscode.TreeDataProvider<Node> {
+export class RepoProvider implements vscode.TreeDataProvider<Node>, vscode.Disposable {
     private _onDidChange = new vscode.EventEmitter<Node | undefined>();
     readonly onDidChangeTreeData = this._onDidChange.event;
+    private disposables: vscode.Disposable[] = [];
+
+    /** Coalesced refs snapshot shared across Branches / Remotes / Tags within one refresh cycle. */
+    private refsCache: { root: string; generation: number; promise: Promise<Ref[]> } | undefined;
 
     constructor(private resolveGit: () => Promise<Git | undefined>) {
-        repoChanged.event(() => this._onDidChange.fire(undefined));
+        this.disposables.push(
+            repoChanged.event(() => this.refresh())
+        );
     }
 
     refresh(): void {
+        this.refsCache = undefined;
         this._onDidChange.fire(undefined);
     }
 
@@ -40,11 +48,30 @@ export class RepoProvider implements vscode.TreeDataProvider<Node> {
         return node;
     }
 
+    private getRefs(git: Git): Promise<Ref[]> {
+        const generation = getRepoGeneration();
+        if (
+            this.refsCache &&
+            this.refsCache.root === git.repoRoot &&
+            this.refsCache.generation === generation
+        ) {
+            return this.refsCache.promise;
+        }
+        const promise = git.refs().catch(err => {
+            if (this.refsCache?.promise === promise) { this.refsCache = undefined; }
+            throw err;
+        });
+        this.refsCache = { root: git.repoRoot, generation, promise };
+        return promise;
+    }
+
     async getChildren(node?: Node): Promise<Node[]> {
         const git = await this.resolveGit();
         if (!git) { return []; }
 
         if (!node) {
+            // Prime refs once so the three ref groups share a single `git for-each-ref` spawn.
+            void this.getRefs(git).catch(() => undefined);
             return GROUPS.map(g => {
                 const n = new Node(g.label, vscode.TreeItemCollapsibleState.Expanded, g.id);
                 n.iconPath = new vscode.ThemeIcon(g.icon);
@@ -57,7 +84,7 @@ export class RepoProvider implements vscode.TreeDataProvider<Node> {
             if (node.group === 'stashes') {
                 return (await git.stashes()).map(s => this.stashNode(s));
             }
-            const refs = await git.refs();
+            const refs = await this.getRefs(git);
             const wanted =
                 node.group === 'branches' ? 'head' : node.group === 'remotes' ? 'remote' : 'tag';
             return refs.filter(r => r.type === wanted).map(r => this.refNode(r));
@@ -98,5 +125,11 @@ export class RepoProvider implements vscode.TreeDataProvider<Node> {
             arguments: [stash.name]
         };
         return n;
+    }
+
+    dispose(): void {
+        this.refsCache = undefined;
+        this._onDidChange.dispose();
+        this.disposables.forEach(d => d.dispose());
     }
 }

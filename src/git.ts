@@ -1,5 +1,7 @@
 import * as cp from 'child_process';
+import * as fs from 'fs';
 import * as path from 'path';
+import { commitDetailCache, repoRootCache } from './cache';
 
 export interface Commit {
     hash: string;
@@ -9,6 +11,10 @@ export interface Commit {
     date: number; // unix seconds
     refs: string[];
     subject: string;
+}
+
+export interface FileCommit extends Commit {
+    pathAtCommit: string;
 }
 
 export interface BlameInfo {
@@ -23,6 +29,8 @@ export interface ChangedFile {
     status: string; // A M D R...
     path: string;
     oldPath?: string; // for renames
+    additions?: number;
+    deletions?: number;
 }
 
 export type RefType = 'head' | 'remote' | 'tag';
@@ -57,65 +65,347 @@ export interface CommitDetail extends Commit {
     files: ChangedFile[];
 }
 
+export interface ReflogEntry {
+    selector: string;
+    hash: string;
+    shortHash: string;
+    subject: string;
+    date: number;
+}
+
+export type SearchMode = 'grep' | 'author' | 'pickaxe' | 'path';
+
+export interface LogOptions {
+    firstParent?: boolean;
+    search?: string;
+    searchMode?: SearchMode;
+    signal?: AbortSignal;
+}
+
+export interface ExecOptions {
+    signal?: AbortSignal;
+    readOnly?: boolean;
+    stdin?: string;
+    maxBuffer?: number;
+}
+
 const FIELD = '\x1f';
 const RECORD = '\x1e';
+const ZERO_HASH = '0000000000000000000000000000000000000000';
+const HEX40 = /^[0-9a-f]{40}$/;
+
+const READ_ENV: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+const inFlightRepoRoot = new Map<string, Promise<string | undefined>>();
+const gitInstances = new Map<string, Git>();
+
+function isHex40(s: string): boolean {
+    return s.length === 40 && HEX40.test(s);
+}
+
+function makeAbortError(): Error {
+    const err = new Error('Operation aborted');
+    err.name = 'AbortError';
+    return err;
+}
+
+export function isAbortError(e: unknown): boolean {
+    return e instanceof Error && e.name === 'AbortError';
+}
+
+function parseRefs(refs: string): string[] {
+    if (!refs) { return []; }
+    const out: string[] = [];
+    let start = 0;
+    while (start < refs.length) {
+        let end = refs.indexOf(', ', start);
+        if (end < 0) { end = refs.length; }
+        let token = refs.slice(start, end);
+        if (token.startsWith('HEAD -> ')) { token = token.slice(8); }
+        if (token) { out.push(token); }
+        start = end + 2;
+    }
+    return out;
+}
+
+function parseParents(parents: string): string[] {
+    if (!parents) { return []; }
+    const sp = parents.indexOf(' ');
+    if (sp < 0) { return [parents]; }
+    const out: string[] = [];
+    let start = 0;
+    while (start < parents.length) {
+        let end = parents.indexOf(' ', start);
+        if (end < 0) { end = parents.length; }
+        if (end > start) { out.push(parents.slice(start, end)); }
+        start = end + 1;
+    }
+    return out;
+}
+
+function parseNameStatus(out: string): ChangedFile[] {
+    const files: ChangedFile[] = [];
+    let start = 0;
+    const len = out.length;
+    while (start < len) {
+        let end = out.indexOf('\n', start);
+        if (end < 0) { end = len; }
+        let lineEnd = end;
+        if (lineEnd > start && out.charCodeAt(lineEnd - 1) === 13) { lineEnd--; }
+        if (lineEnd > start) {
+            const line = out.slice(start, lineEnd);
+            const t1 = line.indexOf('\t');
+            if (t1 > 0) {
+                const status = line.slice(0, t1);
+                if (status.charCodeAt(0) === 82 /* 'R' */ || status.charCodeAt(0) === 67 /* 'C' */) {
+                    const t2 = line.indexOf('\t', t1 + 1);
+                    if (t2 > t1) {
+                        files.push({
+                            status: status[0],
+                            oldPath: line.slice(t1 + 1, t2),
+                            path: line.slice(t2 + 1)
+                        });
+                    }
+                } else {
+                    files.push({ status: status[0], path: line.slice(t1 + 1) });
+                }
+            }
+        }
+        start = end + 1;
+    }
+    return files;
+}
+
+/**
+ * Parse combined `--raw --numstat -M` diff output (one pass, zero regex).
+ * Raw lines carry exact status + rename old/new paths; numstat lines carry +add/-del counts.
+ */
+function parseRawAndNumstat(out: string): ChangedFile[] {
+    const files: ChangedFile[] = [];
+    const byPath = new Map<string, ChangedFile>();
+    const rawOrder: ChangedFile[] = [];
+    let numstatIdx = 0;
+
+    let start = 0;
+    const len = out.length;
+    while (start < len) {
+        let end = out.indexOf('\n', start);
+        if (end < 0) { end = len; }
+        let lineEnd = end;
+        if (lineEnd > start && out.charCodeAt(lineEnd - 1) === 13) { lineEnd--; }
+        if (lineEnd > start) {
+            const line = out.slice(start, lineEnd);
+            if (line.charCodeAt(0) === 58 /* ':' */) {
+                // :oldmode newmode oldsha newsha status\toldPath[\tnewPath]
+                const t1 = line.indexOf('\t');
+                if (t1 > 0) {
+                    const sp = line.lastIndexOf(' ', t1);
+                    const status = sp >= 0 ? line.slice(sp + 1, t1) : 'M';
+                    const code = status.charCodeAt(0);
+                    let file: ChangedFile;
+                    if (code === 82 /* R */ || code === 67 /* C */) {
+                        const t2 = line.indexOf('\t', t1 + 1);
+                        if (t2 > t1) {
+                            file = {
+                                status: status[0],
+                                oldPath: line.slice(t1 + 1, t2),
+                                path: line.slice(t2 + 1)
+                            };
+                        } else {
+                            file = { status: status[0], path: line.slice(t1 + 1) };
+                        }
+                    } else {
+                        file = { status: status[0], path: line.slice(t1 + 1) };
+                    }
+                    files.push(file);
+                    rawOrder.push(file);
+                    byPath.set(file.path, file);
+                }
+            } else {
+                // numstat: "<add>\t<del>\t<path>" (or "-\t-\t<path>" for binary)
+                const t1 = line.indexOf('\t');
+                if (t1 > 0) {
+                    const t2 = line.indexOf('\t', t1 + 1);
+                    if (t2 > t1) {
+                        const addStr = line.slice(0, t1);
+                        const delStr = line.slice(t1 + 1, t2);
+                        const p = line.slice(t2 + 1);
+                        // Numstat emits entries in the exact same order as --raw, which also
+                        // handles rename `{a => b}` formatting without parsing braces.
+                        const target = rawOrder[numstatIdx] ?? byPath.get(p);
+                        numstatIdx++;
+                        if (target && addStr !== '-' && delStr !== '-') {
+                            const add = parseInt(addStr, 10);
+                            const del = parseInt(delStr, 10);
+                            if (!Number.isNaN(add) && !Number.isNaN(del)) {
+                                target.additions = add;
+                                target.deletions = del;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        start = end + 1;
+    }
+    return files;
+}
 
 export class Git {
     constructor(public readonly repoRoot: string) {}
 
-    exec(args: string[]): Promise<string> {
+    /** Reuse a single Git wrapper per normalized repo root. */
+    static forRoot(repoRoot: string): Git {
+        let inst = gitInstances.get(repoRoot);
+        if (!inst) {
+            inst = new Git(repoRoot);
+            gitInstances.set(repoRoot, inst);
+        }
+        return inst;
+    }
+
+    static clearRepoRootCache(): void {
+        repoRootCache.clear();
+        inFlightRepoRoot.clear();
+    }
+
+    exec(args: string[], options?: ExecOptions): Promise<string> {
+        const signal = options?.signal;
+        if (signal?.aborted) {
+            return Promise.reject(makeAbortError());
+        }
+        const fullArgs = ['-c', 'core.quotepath=false', ...args];
         return new Promise((resolve, reject) => {
-            cp.execFile(
+            let settled = false;
+            const child = cp.execFile(
                 'git',
-                args,
-                { cwd: this.repoRoot, maxBuffer: 100 * 1024 * 1024 },
-                (err, stdout, stderr) => (err ? reject(new Error(stderr.trim() || err.message)) : resolve(stdout))
+                fullArgs,
+                {
+                    cwd: this.repoRoot,
+                    maxBuffer: options?.maxBuffer ?? 100 * 1024 * 1024,
+                    env: options?.readOnly === false ? undefined : READ_ENV
+                },
+                (err, stdout, stderr) => {
+                    if (settled) { return; }
+                    settled = true;
+                    if (signal && onAbort) { signal.removeEventListener('abort', onAbort); }
+                    if (signal?.aborted) {
+                        reject(makeAbortError());
+                    } else if (err) {
+                        reject(new Error(stderr.trim() || err.message));
+                    } else {
+                        resolve(stdout);
+                    }
+                }
             );
+            const onAbort = signal
+                ? () => {
+                    if (settled) { return; }
+                    settled = true;
+                    try { child.kill(); } catch { /* ignore */ }
+                    reject(makeAbortError());
+                }
+                : undefined;
+            if (signal && onAbort) {
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+            if (options?.stdin !== undefined && child.stdin) {
+                child.stdin.on('error', () => { /* ignore EPIPE if killed */ });
+                child.stdin.end(options.stdin);
+            }
         });
     }
 
-    static repoRootFor(fsPath: string): Promise<string | undefined> {
-        const dir = path.extname(fsPath) ? path.dirname(fsPath) : fsPath;
-        return new Promise(resolve => {
-            cp.execFile('git', ['rev-parse', '--show-toplevel'], { cwd: dir }, (err, stdout) =>
-                resolve(err ? undefined : stdout.trim())
+    static async repoRootFor(fsPath: string): Promise<string | undefined> {
+        let dir = fsPath;
+        try {
+            const st = await fs.promises.stat(fsPath);
+            if (!st.isDirectory()) { dir = path.dirname(fsPath); }
+        } catch {
+            // Path might be a deleted/virtual file; fall back to its parent directory.
+            dir = path.dirname(fsPath);
+        }
+
+        const key = process.platform === 'win32' ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+        if (repoRootCache.has(key)) {
+            return repoRootCache.get(key) ?? undefined;
+        }
+        const inflight = inFlightRepoRoot.get(key);
+        if (inflight) { return inflight; }
+
+        const task = new Promise<string | undefined>(resolve => {
+            cp.execFile(
+                'git',
+                ['rev-parse', '--show-toplevel'],
+                { cwd: dir, env: READ_ENV },
+                (err, stdout) => {
+                    const root = err ? undefined : stdout.trim() || undefined;
+                    repoRootCache.set(key, root ?? null);
+                    inFlightRepoRoot.delete(key);
+                    resolve(root);
+                }
             );
         });
+        inFlightRepoRoot.set(key, task);
+        return task;
     }
 
     relative(fsPath: string): string {
         return path.relative(this.repoRoot, fsPath).replace(/\\/g, '/');
     }
 
+    /** Single-pass scanner avoiding intermediate split/map/filter arrays. */
     private parseLog(raw: string): Commit[] {
-        return raw
-            .split(RECORD)
-            .map(r => r.replace(/^\n/, ''))
-            .filter(r => r.trim().length > 0)
-            .map(r => {
-                const [hash, parents, author, email, date, refs, subject] = r.split(FIELD);
-                return {
-                    hash,
-                    parents: parents ? parents.split(' ').filter(Boolean) : [],
-                    author,
-                    email,
-                    date: parseInt(date, 10),
-                    refs: refs
-                        ? refs.split(', ').map(s => s.replace('HEAD -> ', '')).filter(Boolean)
-                        : [],
-                    subject
-                };
-            });
+        const commits: Commit[] = [];
+        const len = raw.length;
+        let pos = 0;
+
+        while (pos < len) {
+            const recEnd = raw.indexOf(RECORD, pos);
+            const end = recEnd < 0 ? len : recEnd;
+
+            // Skip leading newlines/CR between records.
+            let start = pos;
+            while (start < end) {
+                const c = raw.charCodeAt(start);
+                if (c === 10 || c === 13) { start++; } else { break; }
+            }
+
+            if (start < end) {
+                const f1 = raw.indexOf(FIELD, start);
+                if (f1 >= 0 && f1 < end) {
+                    const f2 = raw.indexOf(FIELD, f1 + 1);
+                    const f3 = f2 >= 0 && f2 < end ? raw.indexOf(FIELD, f2 + 1) : -1;
+                    const f4 = f3 >= 0 && f3 < end ? raw.indexOf(FIELD, f3 + 1) : -1;
+                    const f5 = f4 >= 0 && f4 < end ? raw.indexOf(FIELD, f4 + 1) : -1;
+                    const f6 = f5 >= 0 && f5 < end ? raw.indexOf(FIELD, f5 + 1) : -1;
+                    if (f6 >= 0 && f6 < end) {
+                        commits.push({
+                            hash: raw.slice(start, f1),
+                            parents: parseParents(raw.slice(f1 + 1, f2)),
+                            author: raw.slice(f2 + 1, f3),
+                            email: raw.slice(f3 + 1, f4),
+                            date: parseInt(raw.slice(f4 + 1, f5), 10),
+                            refs: parseRefs(raw.slice(f5 + 1, f6)),
+                            subject: raw.slice(f6 + 1, end)
+                        });
+                    }
+                }
+            }
+            if (recEnd < 0) { break; }
+            pos = recEnd + 1;
+        }
+        return commits;
     }
 
-    private static LOG_FORMAT = `%H${FIELD}%P${FIELD}%an${FIELD}%ae${FIELD}%at${FIELD}%D${FIELD}%s${RECORD}`;
+    private static LOG_FIELDS = `%H${FIELD}%P${FIELD}%an${FIELD}%ae${FIELD}%at${FIELD}%D${FIELD}%s`;
+    private static LOG_FORMAT = `${Git.LOG_FIELDS}${RECORD}`;
 
     /**
      * One page of the graph. `scope` is a ref name to limit it to; omit for
      * every branch. `skip` walks past commits already loaded — the topological
      * order is deterministic, so paging this way cannot repeat or drop a commit.
      */
-    log(maxCount: number, scope?: string, skip = 0): Promise<Commit[]> {
+    log(maxCount: number, scope?: string, skip = 0, options?: LogOptions): Promise<Commit[]> {
         const args = ['log'];
         if (scope) {
             args.push(scope);
@@ -125,22 +415,94 @@ export class Git {
             // --exclude only applies to the --all that follows it.
             args.push('--exclude=refs/stash', '--all');
         }
-        args.push('--topo-order', `--max-count=${maxCount}`, `--format=${Git.LOG_FORMAT}`);
+        args.push('--topo-order');
+        if (options?.firstParent) { args.push('--first-parent'); }
+        const search = options?.search?.trim();
+        const mode = options?.searchMode ?? 'grep';
+        if (search) {
+            if (mode === 'grep') {
+                args.push(`--grep=${search}`, '--regexp-ignore-case');
+            } else if (mode === 'author') {
+                args.push(`--author=${search}`, '--regexp-ignore-case');
+            } else if (mode === 'pickaxe') {
+                args.push('-S', search);
+            }
+        }
+        args.push(`--max-count=${maxCount}`, `--format=${Git.LOG_FORMAT}`);
         if (skip > 0) { args.push(`--skip=${skip}`); }
-        return this.exec(args).then(out => this.parseLog(out));
+        if (search && mode === 'path') {
+            args.push('--', search);
+        }
+        return this.exec(args, { signal: options?.signal }).then(out => this.parseLog(out));
     }
 
-    fileLog(fsPath: string, maxCount = 500): Promise<Commit[]> {
-        return this.exec([
-            'log', '--follow', `--max-count=${maxCount}`, `--format=${Git.LOG_FORMAT}`, '--', this.relative(fsPath)
-        ]).then(out => this.parseLog(out));
+    /**
+     * File history following renames, capturing the exact path at every commit in
+     * one single git process so diffing a revision needs zero extra git calls.
+     */
+    async fileLogWithPaths(fsPath: string, maxCount = 500, signal?: AbortSignal): Promise<FileCommit[]> {
+        const rel = this.relative(fsPath);
+        const out = await this.exec(
+            ['log', '--follow', `--max-count=${maxCount}`, '--name-only', `--format=${RECORD}${Git.LOG_FIELDS}`, '--', rel],
+            { signal }
+        );
+        const commits: FileCommit[] = [];
+        const len = out.length;
+        let pos = out.indexOf(RECORD);
+        while (pos >= 0 && pos < len) {
+            const nextRec = out.indexOf(RECORD, pos + 1);
+            const blockEnd = nextRec < 0 ? len : nextRec;
+            const headerStart = pos + 1;
+            const headerEndRaw = out.indexOf('\n', headerStart);
+            const headerEnd = headerEndRaw >= 0 && headerEndRaw < blockEnd ? headerEndRaw : blockEnd;
+            const header = out.slice(headerStart, headerEnd).replace(/\r$/, '');
+
+            const f1 = header.indexOf(FIELD);
+            const f2 = f1 >= 0 ? header.indexOf(FIELD, f1 + 1) : -1;
+            const f3 = f2 >= 0 ? header.indexOf(FIELD, f2 + 1) : -1;
+            const f4 = f3 >= 0 ? header.indexOf(FIELD, f3 + 1) : -1;
+            const f5 = f4 >= 0 ? header.indexOf(FIELD, f4 + 1) : -1;
+            const f6 = f5 >= 0 ? header.indexOf(FIELD, f5 + 1) : -1;
+
+            if (f6 >= 0) {
+                let pathAtCommit = rel;
+                let linePos = headerEnd + 1;
+                while (linePos < blockEnd) {
+                    let nl = out.indexOf('\n', linePos);
+                    if (nl < 0 || nl > blockEnd) { nl = blockEnd; }
+                    const candidate = out.slice(linePos, nl).trim();
+                    if (candidate) {
+                        pathAtCommit = candidate;
+                        break;
+                    }
+                    linePos = nl + 1;
+                }
+                commits.push({
+                    hash: header.slice(0, f1),
+                    parents: parseParents(header.slice(f1 + 1, f2)),
+                    author: header.slice(f2 + 1, f3),
+                    email: header.slice(f3 + 1, f4),
+                    date: parseInt(header.slice(f4 + 1, f5), 10),
+                    refs: parseRefs(header.slice(f5 + 1, f6)),
+                    subject: header.slice(f6 + 1),
+                    pathAtCommit
+                });
+            }
+            pos = nextRec;
+        }
+        return commits;
+    }
+
+    fileLog(fsPath: string, maxCount = 500, signal?: AbortSignal): Promise<FileCommit[]> {
+        return this.fileLogWithPaths(fsPath, maxCount, signal);
     }
 
     /** Content of file at commit. Empty string if file did not exist. */
-    async show(hash: string, relPath: string): Promise<string> {
+    async show(hash: string, relPath: string, signal?: AbortSignal): Promise<string> {
         try {
-            return await this.exec(['show', `${hash}:${relPath}`]);
-        } catch {
+            return await this.exec(['show', `${hash}:${relPath}`], { signal });
+        } catch (e) {
+            if (isAbortError(e)) { throw e; }
             return '';
         }
     }
@@ -156,11 +518,20 @@ export class Git {
             const out = await this.exec([
                 'log', '--follow', `--format=${RECORD}%H`, '--name-only', '--', rel
             ]);
-            for (const block of out.split(RECORD)) {
-                const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
-                if (lines[0] === hash) {
-                    return lines[1] ?? rel;
-                }
+            const needle = `${RECORD}${hash}`;
+            const idx = out.indexOf(needle);
+            if (idx < 0) { return rel; }
+            const nextRec = out.indexOf(RECORD, idx + needle.length);
+            const blockEnd = nextRec < 0 ? out.length : nextRec;
+            const nl = out.indexOf('\n', idx + needle.length);
+            if (nl < 0 || nl >= blockEnd) { return rel; }
+            let p = nl + 1;
+            while (p < blockEnd) {
+                let end = out.indexOf('\n', p);
+                if (end < 0 || end > blockEnd) { end = blockEnd; }
+                const candidate = out.slice(p, end).trim();
+                if (candidate) { return candidate; }
+                p = end + 1;
             }
             return rel;
         } catch {
@@ -168,64 +539,69 @@ export class Git {
         }
     }
 
-    async changedFiles(hash: string): Promise<ChangedFile[]> {
-        const base = ['diff-tree', '--no-commit-id', '--name-status', '-r', '-M'];
-        // Diff against the first parent explicitly: plain `diff-tree <merge>`
-        // prints nothing, and `-m` prints one diff per parent run together.
-        let out: string;
-        try {
-            out = await this.exec([...base, `${hash}^`, hash]);
-        } catch {
-            out = await this.exec([...base, '--root', hash]); // root commit has no parent
-        }
-        return out
-            .trim()
-            .split('\n')
-            .filter(Boolean)
-            .map(line => {
-                const parts = line.split('\t');
-                const status = parts[0];
-                if (status.startsWith('R') && parts.length === 3) {
-                    return { status: 'R', oldPath: parts[1], path: parts[2] };
-                }
-                return { status: status[0], path: parts[1] };
-            });
+    async changedFiles(hash: string, signal?: AbortSignal): Promise<ChangedFile[]> {
+        // One process for root, normal, merge, AND stash commits:
+        // `git show --first-parent -m --root` diffs merges strictly against parent 1
+        // and handles root commits without needing a fallback spawn.
+        const out = await this.exec(
+            ['show', '--first-parent', '-m', '--root', '--format=', '--name-status', '-M', hash],
+            { signal }
+        );
+        return parseNameStatus(out);
     }
 
-    async blameLine(fsPath: string, line: number, content?: string): Promise<BlameInfo | undefined> {
+    /** Files differing between two arbitrary commits (fromHash -> toHash). */
+    async diffCommits(fromHash: string, toHash: string, signal?: AbortSignal): Promise<ChangedFile[]> {
+        const out = await this.exec(['diff', '--name-status', '-M', fromHash, toHash], { signal });
+        return parseNameStatus(out);
+    }
+
+    async blameLine(
+        fsPath: string,
+        line: number,
+        content?: string,
+        signal?: AbortSignal
+    ): Promise<BlameInfo | undefined> {
         const rel = this.relative(fsPath);
         const args = ['blame', '--porcelain', '-L', `${line},${line}`];
         if (content !== undefined) {
             args.push('--contents', '-');
         }
         args.push('--', rel);
-        const out = await new Promise<string>((resolve, reject) => {
-            const child = cp.execFile(
-                'git',
-                args,
-                { cwd: this.repoRoot, maxBuffer: 10 * 1024 * 1024 },
-                (err, stdout, stderr) => (err ? reject(new Error(stderr.trim() || err.message)) : resolve(stdout))
-            );
-            if (content !== undefined && child.stdin) {
-                child.stdin.write(content);
-                child.stdin.end();
-            }
+        const out = await this.exec(args, {
+            signal,
+            stdin: content,
+            maxBuffer: 10 * 1024 * 1024
         });
-        const lines = out.split('\n');
-        if (!lines[0]) {
-            return undefined;
+        if (!out) { return undefined; }
+
+        const nl0 = out.indexOf('\n');
+        const firstLine = nl0 < 0 ? out : out.slice(0, nl0);
+        const sp = firstLine.indexOf(' ');
+        const hash = sp > 0 ? firstLine.slice(0, sp) : firstLine;
+        if (hash.length !== 40) { return undefined; }
+
+        let author = '';
+        let date = 0;
+        let summary = '';
+        let pos = nl0 < 0 ? out.length : nl0 + 1;
+        while (pos < out.length) {
+            let nl = out.indexOf('\n', pos);
+            if (nl < 0) { nl = out.length; }
+            const lineStr = out.slice(pos, nl).replace(/\r$/, '');
+            if (lineStr.charCodeAt(0) === 9 /* '\t' */) { break; }
+            if (lineStr.startsWith('author ')) { author = lineStr.slice(7); }
+            else if (lineStr.startsWith('author-time ')) { date = parseInt(lineStr.slice(12), 10); }
+            else if (lineStr.startsWith('summary ')) { summary = lineStr.slice(8); }
+            pos = nl + 1;
         }
-        const hash = lines[0].split(' ')[0];
-        const get = (key: string) => {
-            const l = lines.find(x => x.startsWith(key + ' '));
-            return l ? l.substring(key.length + 1) : '';
-        };
-        const isUncommitted = /^0+$/.test(hash);
+
+        const isUncommitted = hash === ZERO_HASH;
         return {
             hash,
-            author: isUncommitted ? 'You' : get('author'),
-            date: parseInt(get('author-time') || '0', 10),
-            summary: isUncommitted ? 'Uncommitted changes' : get('summary'),
+            author: isUncommitted ? 'You' : author,
+            date,
+            summary: isUncommitted ? 'Uncommitted changes' : summary,
             isUncommitted
         };
     }
@@ -234,128 +610,205 @@ export class Git {
      * Blame for every line, indexed by line number - 1. `content` blames an
      * unsaved buffer so the result lines up with what the editor shows.
      */
-    async blameFile(fsPath: string, content?: string): Promise<BlameInfo[]> {
+    async blameFile(fsPath: string, content?: string, signal?: AbortSignal): Promise<BlameInfo[]> {
         const args = ['blame', '--porcelain'];
         if (content !== undefined) { args.push('--contents', '-'); }
         args.push('--', this.relative(fsPath));
 
-        const out = await new Promise<string>((resolve, reject) => {
-            const child = cp.execFile(
-                'git',
-                args,
-                { cwd: this.repoRoot, maxBuffer: 100 * 1024 * 1024 },
-                (err, stdout, stderr) => (err ? reject(new Error(stderr.trim() || err.message)) : resolve(stdout))
-            );
-            if (content !== undefined && child.stdin) {
-                child.stdin.write(content);
-                child.stdin.end();
-            }
-        });
+        const out = await this.exec(args, { signal, stdin: content });
 
         // Porcelain repeats a commit's metadata only the first time it appears.
-        const seen = new Map<string, { author: string; date: number; summary: string }>();
-        const lines = out.split('\n');
+        // Reuse the same BlameInfo object across every line belonging to that commit
+        // to cut memory allocations and let downstream caches deduplicate by reference/hash.
+        const seen = new Map<string, BlameInfo>();
         const result: BlameInfo[] = [];
-        let i = 0;
-        while (i < lines.length) {
-            const header = /^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$/.exec(lines[i]);
-            if (!header) { i++; continue; }
-            const hash = header[1];
-            const finalLine = parseInt(header[2], 10);
-            i++;
+        const len = out.length;
+        let pos = 0;
 
-            const info = seen.get(hash) ?? { author: '', date: 0, summary: '' };
-            while (i < lines.length && !lines[i].startsWith('\t')) {
-                const line = lines[i];
-                // "author " must not swallow "author-time" / "author-mail".
-                if (line.startsWith('author ')) { info.author = line.substring(7); }
-                else if (line.startsWith('author-time ')) { info.date = parseInt(line.substring(12), 10); }
-                else if (line.startsWith('summary ')) { info.summary = line.substring(8); }
-                i++;
+        while (pos < len) {
+            let nl = out.indexOf('\n', pos);
+            if (nl < 0) { nl = len; }
+            const end = nl > pos && out.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+            const lineLen = end - pos;
+
+            // Header format: "<40-hex-hash> <origLine> <finalLine>[ <numLines>]"
+            if (lineLen >= 44 && out.charCodeAt(pos + 40) === 32) {
+                const hash = out.slice(pos, pos + 40);
+                const sp2 = out.indexOf(' ', pos + 41);
+                if (sp2 > pos + 41 && sp2 < end) {
+                    const sp3 = out.indexOf(' ', sp2 + 1);
+                    const finalEnd = sp3 > sp2 && sp3 < end ? sp3 : end;
+                    const finalLine = parseInt(out.slice(sp2 + 1, finalEnd), 10);
+                    pos = nl + 1;
+
+                    let info = seen.get(hash);
+                    const isNew = info === undefined;
+                    if (!info) {
+                        const isUncommitted = hash === ZERO_HASH;
+                        info = {
+                            hash,
+                            author: isUncommitted ? 'You' : '',
+                            date: 0,
+                            summary: isUncommitted ? 'Uncommitted changes' : '',
+                            isUncommitted
+                        };
+                        seen.set(hash, info);
+                    }
+
+                    while (pos < len && out.charCodeAt(pos) !== 9 /* '\t' */) {
+                        let mnl = out.indexOf('\n', pos);
+                        if (mnl < 0) { mnl = len; }
+                        if (isNew && !info.isUncommitted) {
+                            const mend = mnl > pos && out.charCodeAt(mnl - 1) === 13 ? mnl - 1 : mnl;
+                            const mline = out.slice(pos, mend);
+                            if (mline.startsWith('author ')) { info.author = mline.slice(7); }
+                            else if (mline.startsWith('author-time ')) { info.date = parseInt(mline.slice(12), 10); }
+                            else if (mline.startsWith('summary ')) { info.summary = mline.slice(8); }
+                        }
+                        pos = mnl + 1;
+                    }
+                    // Skip the tab-prefixed source line.
+                    if (pos < len && out.charCodeAt(pos) === 9) {
+                        const snl = out.indexOf('\n', pos);
+                        pos = snl < 0 ? len : snl + 1;
+                    }
+
+                    if (!Number.isNaN(finalLine) && finalLine > 0) {
+                        result[finalLine - 1] = info;
+                    }
+                    continue;
+                }
             }
-            seen.set(hash, info);
-            i++; // the tab-prefixed source line
-
-            const isUncommitted = /^0+$/.test(hash);
-            result[finalLine - 1] = {
-                hash,
-                author: isUncommitted ? 'You' : info.author,
-                date: info.date,
-                summary: isUncommitted ? 'Uncommitted changes' : info.summary,
-                isUncommitted
-            };
+            pos = nl + 1;
         }
         return result;
     }
 
     // ---------------------------------------------------------------- reading
 
-    async commitDetail(hash: string): Promise<CommitDetail> {
+    async commitDetail(hash: string, signal?: AbortSignal): Promise<CommitDetail> {
+        const cacheKey = isHex40(hash) ? `${this.repoRoot}\0${hash}` : undefined;
+        if (cacheKey) {
+            const cached = commitDetailCache.get(cacheKey) as CommitDetail | undefined;
+            if (cached) { return cached; }
+        }
+
+        // Single git process fetches commit metadata, --raw status/renames, AND --numstat +add/-del.
         const fmt = [
             '%H', '%P', '%an', '%ae', '%at', '%D', '%s', '%cn', '%ct', '%b'
         ].join(FIELD);
-        const out = await this.exec(['show', '--no-patch', `--format=${fmt}`, hash]);
+        const out = await this.exec(
+            ['show', '--first-parent', '-m', '--root', '--raw', '--numstat', '-M', `--format=${fmt}${RECORD}`, hash],
+            { signal }
+        );
+
+        const recIdx = out.indexOf(RECORD);
+        const metaPart = recIdx >= 0 ? out.slice(0, recIdx) : out;
+        const diffPart = recIdx >= 0 ? out.slice(recIdx + 1) : '';
+
         const [h, parents, author, email, date, refs, subject, committer, cdate, ...rest] =
-            out.split(FIELD);
-        return {
-            hash: h,
-            parents: parents ? parents.split(' ').filter(Boolean) : [],
-            author,
-            email,
+            metaPart.split(FIELD);
+
+        const detail: CommitDetail = {
+            hash: h.trim(),
+            parents: parseParents(parents ?? ''),
+            author: author ?? '',
+            email: email ?? '',
             date: parseInt(date, 10),
-            refs: refs ? refs.split(', ').map(s => s.replace('HEAD -> ', '')).filter(Boolean) : [],
-            subject,
-            committer,
+            refs: parseRefs(refs ?? ''),
+            subject: subject ?? '',
+            committer: committer ?? '',
             committerDate: parseInt(cdate, 10),
             // %b may itself contain the separator if a commit body does; rejoin.
             body: rest.join(FIELD).trim(),
-            files: await this.changedFiles(hash)
+            files: parseRawAndNumstat(diffPart)
         };
+
+        if (cacheKey) {
+            commitDetailCache.set(cacheKey, detail);
+        }
+        return detail;
     }
 
-    async refs(): Promise<Ref[]> {
+    /** Resolve a short hash, tag, or ref to a 40-char commit hash, or undefined. */
+    async resolveCommit(rev: string, signal?: AbortSignal): Promise<string | undefined> {
+        try {
+            const out = (await this.exec(['rev-parse', '--verify', `${rev}^{commit}`], { signal })).trim();
+            return isHex40(out) ? out : undefined;
+        } catch (e) {
+            if (isAbortError(e)) { throw e; }
+            return undefined;
+        }
+    }
+
+    async refs(signal?: AbortSignal): Promise<Ref[]> {
         const fmt = [
             '%(refname)', '%(objectname)', '%(upstream:short)', '%(upstream:track)', '%(HEAD)'
         ].join(FIELD);
-        const out = await this.exec([
-            'for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes', 'refs/tags'
-        ]);
-        return out
-            .split('\n')
-            .filter(Boolean)
-            .map(line => {
+        const out = await this.exec(
+            ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes', 'refs/tags'],
+            { signal }
+        );
+        const result: Ref[] = [];
+        let start = 0;
+        const len = out.length;
+        while (start < len) {
+            let end = out.indexOf('\n', start);
+            if (end < 0) { end = len; }
+            let lineEnd = end;
+            if (lineEnd > start && out.charCodeAt(lineEnd - 1) === 13) { lineEnd--; }
+            if (lineEnd > start) {
+                const line = out.slice(start, lineEnd);
                 const [fullName, hash, upstream, track, head] = line.split(FIELD);
-                const type: RefType = fullName.startsWith('refs/heads/')
-                    ? 'head'
-                    : fullName.startsWith('refs/tags/')
-                        ? 'tag'
-                        : 'remote';
-                const prefix = { head: 'refs/heads/', remote: 'refs/remotes/', tag: 'refs/tags/' }[type];
-                return {
+                let type: RefType;
+                let prefixLen: number;
+                if (fullName.startsWith('refs/heads/')) {
+                    type = 'head';
+                    prefixLen = 11;
+                } else if (fullName.startsWith('refs/tags/')) {
+                    type = 'tag';
+                    prefixLen = 10;
+                } else {
+                    type = 'remote';
+                    prefixLen = 13; // 'refs/remotes/'.length
+                }
+                let ahead = 0;
+                let behind = 0;
+                if (track) {
+                    const aIdx = track.indexOf('ahead ');
+                    if (aIdx >= 0) { ahead = parseInt(track.slice(aIdx + 6), 10) || 0; }
+                    const bIdx = track.indexOf('behind ');
+                    if (bIdx >= 0) { behind = parseInt(track.slice(bIdx + 7), 10) || 0; }
+                }
+                result.push({
                     type,
-                    name: fullName.substring(prefix.length),
+                    name: fullName.slice(prefixLen),
                     fullName,
                     hash,
                     upstream: upstream || undefined,
-                    ahead: parseInt(/ahead (\d+)/.exec(track ?? '')?.[1] ?? '0', 10),
-                    behind: parseInt(/behind (\d+)/.exec(track ?? '')?.[1] ?? '0', 10),
+                    ahead,
+                    behind,
                     current: head === '*'
-                };
-            })
-            // HEAD~ order is arbitrary from for-each-ref; current branch first, then name.
-            .sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name));
+                });
+            }
+            start = end + 1;
+        }
+        // HEAD~ order is arbitrary from for-each-ref; current branch first, then name.
+        result.sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name));
+        return result;
     }
 
     /** Branch name, or undefined when HEAD is detached. */
-    async currentBranch(): Promise<string | undefined> {
-        const name = (await this.exec(['branch', '--show-current'])).trim();
+    async currentBranch(signal?: AbortSignal): Promise<string | undefined> {
+        const name = (await this.exec(['branch', '--show-current'], { signal })).trim();
         return name || undefined;
     }
 
-    async stashes(): Promise<Stash[]> {
-        const out = await this.exec([
-            'stash', 'list', `--format=%gd${FIELD}%gs${FIELD}%at${RECORD}`
-        ]);
+    async stashes(signal?: AbortSignal): Promise<Stash[]> {
+        const out = await this.exec(
+            ['stash', 'list', `--format=%gd${FIELD}%gs${FIELD}%at${RECORD}`],
+            { signal }
+        );
         return out
             .split(RECORD)
             .map(r => r.trim())
@@ -374,6 +827,28 @@ export class Git {
             });
     }
 
+    /** Recent reflog entries for quick recovery after hard resets / drops / rebases. */
+    async reflog(maxCount = 50, signal?: AbortSignal): Promise<ReflogEntry[]> {
+        const out = await this.exec(
+            ['reflog', `-n`, String(maxCount), `--format=%gd${FIELD}%H${FIELD}%h${FIELD}%gs${FIELD}%at${RECORD}`],
+            { signal }
+        );
+        const entries: ReflogEntry[] = [];
+        for (const rec of out.split(RECORD)) {
+            const trimmed = rec.trim();
+            if (!trimmed) { continue; }
+            const [selector, hash, shortHash, subject, date] = trimmed.split(FIELD);
+            entries.push({
+                selector,
+                hash,
+                shortHash,
+                subject: subject ?? '',
+                date: parseInt(date, 10) || 0
+            });
+        }
+        return entries;
+    }
+
     /** Files changed by a stash entry, as a diff against the commit it was made on. */
     stashFiles(name: string): Promise<ChangedFile[]> {
         return this.changedFiles(name);
@@ -383,55 +858,64 @@ export class Git {
     // All local-only. Network operations are delegated to the built-in git
     // extension so its credential handling is reused instead of reimplemented.
 
+    private execWrite(args: string[]): Promise<string> {
+        return this.exec(args, { readOnly: false });
+    }
+
     checkout(ref: string): Promise<string> {
-        return this.exec(['checkout', ref]);
+        return this.execWrite(['checkout', ref]);
     }
 
     checkoutDetached(hash: string): Promise<string> {
-        return this.exec(['checkout', '--detach', hash]);
+        return this.execWrite(['checkout', '--detach', hash]);
+    }
+
+    restoreFileAt(hash: string, relPath: string): Promise<string> {
+        return this.execWrite(['checkout', hash, '--', relPath]);
     }
 
     createBranch(name: string, startPoint: string, checkout: boolean): Promise<string> {
         return checkout
-            ? this.exec(['checkout', '-b', name, startPoint])
-            : this.exec(['branch', name, startPoint]);
+            ? this.execWrite(['checkout', '-b', name, startPoint])
+            : this.execWrite(['branch', name, startPoint]);
     }
 
     deleteBranch(name: string, force: boolean): Promise<string> {
-        return this.exec(['branch', force ? '-D' : '-d', name]);
+        return this.execWrite(['branch', force ? '-D' : '-d', name]);
     }
 
     renameBranch(from: string, to: string): Promise<string> {
-        return this.exec(['branch', '-m', from, to]);
+        return this.execWrite(['branch', '-m', from, to]);
     }
 
     createTag(name: string, hash: string, message?: string): Promise<string> {
         return message
-            ? this.exec(['tag', '-a', name, hash, '-m', message])
-            : this.exec(['tag', name, hash]);
+            ? this.execWrite(['tag', '-a', name, hash, '-m', message])
+            : this.execWrite(['tag', name, hash]);
     }
 
     deleteTag(name: string): Promise<string> {
-        return this.exec(['tag', '-d', name]);
+        return this.execWrite(['tag', '-d', name]);
     }
 
     merge(ref: string, noFastForward: boolean): Promise<string> {
-        return this.exec(noFastForward ? ['merge', '--no-ff', ref] : ['merge', ref]);
+        return this.execWrite(noFastForward ? ['merge', '--no-ff', ref] : ['merge', ref]);
     }
 
     rebase(onto: string): Promise<string> {
-        return this.exec(['rebase', onto]);
+        return this.execWrite(['rebase', onto]);
     }
 
     cherryPick(hash: string): Promise<string> {
-        return this.exec(['cherry-pick', hash]);
+        return this.execWrite(['cherry-pick', hash]);
     }
 
-    revert(hash: string): Promise<string> {
+    async revert(hash: string): Promise<string> {
         // -m 1 is required for merge commits and rejected for ordinary ones,
-        // so pick based on the actual parent count.
-        return this.commitDetail(hash).then(d =>
-            this.exec(d.parents.length > 1 ? ['revert', '--no-edit', '-m', '1', hash] : ['revert', '--no-edit', hash])
+        // so pick based on the actual parent count without diffing files.
+        const parents = await this.parentsOf(hash);
+        return this.execWrite(
+            parents.length > 1 ? ['revert', '--no-edit', '-m', '1', hash] : ['revert', '--no-edit', hash]
         );
     }
 
@@ -456,6 +940,36 @@ export class Git {
         return out.trim().split(' ').slice(1);
     }
 
+    /** Fetch parents for many commits in a single git invocation. */
+    async parentsOfMany(hashes: string[]): Promise<Map<string, string[]>> {
+        const map = new Map<string, string[]>();
+        if (hashes.length === 0) { return map; }
+        const out = await this.exec(['rev-list', '--no-walk', '--parents', ...hashes]);
+        for (const line of out.split('\n')) {
+            const trimmed = line.trim();
+            if (!trimmed) { continue; }
+            const parts = trimmed.split(' ');
+            map.set(parts[0], parts.slice(1));
+        }
+        return map;
+    }
+
+    /** Fetch subjects for many commits in a single git invocation (no diffing). */
+    async commitSubjects(hashes: string[]): Promise<Map<string, string>> {
+        const map = new Map<string, string>();
+        if (hashes.length === 0) { return map; }
+        const out = await this.exec(['show', '-s', `--format=%H${FIELD}%s${RECORD}`, ...hashes]);
+        for (const rec of out.split(RECORD)) {
+            const trimmed = rec.replace(/^\r?\n/, '');
+            if (!trimmed) { continue; }
+            const sep = trimmed.indexOf(FIELD);
+            if (sep > 0) {
+                map.set(trimmed.slice(0, sep), trimmed.slice(sep + 1));
+            }
+        }
+        return map;
+    }
+
     /**
      * Why `hashes` cannot be squashed, or undefined when they can. Expects them
      * newest first: they must form an unbroken first-parent chain, contain no
@@ -465,16 +979,17 @@ export class Git {
         if (hashes.length < 2) {
             return 'Select at least two commits to squash.';
         }
-        const parents = await Promise.all(hashes.map(h => this.parentsOf(h)));
+        const parentsMap = await this.parentsOfMany(hashes);
         for (let i = 0; i < hashes.length; i++) {
+            const p = parentsMap.get(hashes[i]) ?? [];
             const short = hashes[i].substring(0, 8);
-            if (parents[i].length > 1) {
+            if (p.length > 1) {
                 return `${short} is a merge commit, which cannot be squashed.`;
             }
-            if (parents[i].length === 0) {
+            if (p.length === 0) {
                 return `${short} is the first commit of the repository, which cannot be squashed.`;
             }
-            if (i + 1 < hashes.length && parents[i][0] !== hashes[i + 1]) {
+            if (i + 1 < hashes.length && p[0] !== hashes[i + 1]) {
                 return 'Selected commits must be consecutive in history, with no other commit between them.';
             }
         }
@@ -488,10 +1003,10 @@ export class Git {
      */
     private async replayOnto(rewritten: string, replaced: string, branch: string): Promise<void> {
         try {
-            await this.exec(['rebase', '--onto', rewritten, replaced, branch]);
+            await this.execWrite(['rebase', '--onto', rewritten, replaced, branch]);
         } catch (e) {
-            await this.exec(['rebase', '--abort']).catch(() => undefined);
-            await this.exec(['checkout', branch]).catch(() => undefined);
+            await this.execWrite(['rebase', '--abort']).catch(() => undefined);
+            await this.execWrite(['checkout', branch]).catch(() => undefined);
             throw e;
         }
     }
@@ -504,14 +1019,14 @@ export class Git {
         }
         const head = (await this.exec(['rev-parse', 'HEAD'])).trim();
         if (head === hash) {
-            await this.exec(['commit', '--amend', '-m', message]);
+            await this.execWrite(['commit', '--amend', '-m', message]);
             return;
         }
-        await this.exec(['checkout', '--detach', hash]);
+        await this.execWrite(['checkout', '--detach', hash]);
         try {
-            await this.exec(['commit', '--amend', '-m', message]);
+            await this.execWrite(['commit', '--amend', '-m', message]);
         } catch (e) {
-            await this.exec(['checkout', branch]).catch(() => undefined);
+            await this.execWrite(['checkout', branch]).catch(() => undefined);
             throw e;
         }
         const rewritten = (await this.exec(['rev-parse', 'HEAD'])).trim();
@@ -523,13 +1038,14 @@ export class Git {
         if (hashes.length === 0) {
             return 'Select at least one commit to drop.';
         }
-        const parents = await Promise.all(hashes.map(h => this.parentsOf(h)));
+        const parentsMap = await this.parentsOfMany(hashes);
         for (let i = 0; i < hashes.length; i++) {
+            const p = parentsMap.get(hashes[i]) ?? [];
             const short = hashes[i].substring(0, 8);
-            if (parents[i].length > 1) {
+            if (p.length > 1) {
                 return `${short} is a merge commit. Dropping it would flatten the branch it merged in; revert it instead.`;
             }
-            if (parents[i].length === 0) {
+            if (p.length === 0) {
                 return `${short} is the first commit of the repository, which cannot be dropped.`;
             }
         }
@@ -577,37 +1093,37 @@ export class Git {
         const newest = hashes[0];
         const oldest = hashes[hashes.length - 1];
 
-        await this.exec(['checkout', '--detach', newest]);
+        await this.execWrite(['checkout', '--detach', newest]);
         let squashed: string;
         try {
             // Soft reset keeps the newest commit's tree in the index, so one
             // commit on top of the oldest one's parent carries all the changes.
-            await this.exec(['reset', '--soft', `${oldest}^`]);
-            await this.exec(['commit', '-m', message]);
+            await this.execWrite(['reset', '--soft', `${oldest}^`]);
+            await this.execWrite(['commit', '-m', message]);
             squashed = (await this.exec(['rev-parse', 'HEAD'])).trim();
         } catch (e) {
-            await this.exec(['checkout', '--force', branch]).catch(() => undefined);
+            await this.execWrite(['checkout', '--force', branch]).catch(() => undefined);
             throw e;
         }
         await this.replayOnto(squashed, newest, branch);
     }
 
     reset(hash: string, mode: 'soft' | 'mixed' | 'hard'): Promise<string> {
-        return this.exec(['reset', `--${mode}`, hash]);
+        return this.execWrite(['reset', `--${mode}`, hash]);
     }
 
     stashPush(message: string | undefined, includeUntracked: boolean): Promise<string> {
         const args = ['stash', 'push'];
         if (includeUntracked) { args.push('--include-untracked'); }
         if (message) { args.push('-m', message); }
-        return this.exec(args);
+        return this.execWrite(args);
     }
 
     stashApply(name: string, pop: boolean): Promise<string> {
-        return this.exec(['stash', pop ? 'pop' : 'apply', name]);
+        return this.execWrite(['stash', pop ? 'pop' : 'apply', name]);
     }
 
     stashDrop(name: string): Promise<string> {
-        return this.exec(['stash', 'drop', name]);
+        return this.execWrite(['stash', 'drop', name]);
     }
 }

@@ -1,12 +1,21 @@
 ﻿import * as vscode from 'vscode';
 import * as path from 'path';
-import { Git } from './git';
-import { repoChanged } from './events';
+import { Commit, Git, isAbortError, SearchMode } from './git';
+import { notifyRepoChanged, repoChanged } from './events';
 import { timeAgo } from './format';
 import * as actions from './actions';
 
 interface Message {
-    type: 'ready' | 'loadMore' | 'select' | 'action' | 'openFile' | 'fileAction' | 'scope';
+    type:
+        | 'ready'
+        | 'loadMore'
+        | 'select'
+        | 'action'
+        | 'openFile'
+        | 'fileAction'
+        | 'scope'
+        | 'search'
+        | 'firstParent';
     hash?: string;
     hashes?: string[];
     action?: string;
@@ -14,6 +23,23 @@ interface Message {
     oldPath?: string;
     status?: string;
     scope?: string;
+    query?: string;
+    mode?: SearchMode;
+    enabled?: boolean;
+}
+
+const VALID_SEARCH_MODES = new Set<SearchMode>(['grep', 'author', 'pickaxe', 'path']);
+
+/** Slim commit payload for IPC: omits unused email & pre-baked ago string. */
+function toWireCommit(c: Commit) {
+    return {
+        hash: c.hash,
+        parents: c.parents,
+        author: c.author,
+        date: c.date,
+        refs: c.refs,
+        subject: c.subject
+    };
 }
 
 /**
@@ -22,8 +48,18 @@ interface Message {
  */
 export class GraphController {
     private scope: string | undefined;
+    private firstParent = false;
+    private searchQuery: string | undefined;
+    private searchMode: SearchMode = 'grep';
     /** Commits handed to the webview so far, i.e. the next page's --skip. */
     private loaded = 0;
+    private headHash: string | undefined;
+    private isReady = false;
+    private pendingReveal: string | undefined;
+
+    private reloadCtrl: AbortController | undefined;
+    private loadMoreCtrl: AbortController | undefined;
+    private detailCtrl: AbortController | undefined;
 
     constructor(
         private readonly extensionPath: string,
@@ -47,6 +83,7 @@ export class GraphController {
 <body>
 <div id="toolbar">
     <button data-action="refresh" title="Reload the graph">Refresh</button>
+    <button data-action="jumpHead" title="Jump to HEAD commit">HEAD</button>
     <span class="sepbar"></span>
     <button data-action="fetch" title="Fetch from remotes">Fetch</button>
     <button data-action="pull" title="Pull into the current branch">Pull</button>
@@ -54,8 +91,19 @@ export class GraphController {
     <span class="sepbar"></span>
     <button data-action="newBranch" title="Create a branch at the selected commit">Branch…</button>
     <button data-action="stashPush" title="Stash working tree changes">Stash…</button>
+    <button data-action="reflog" title="Open Git Reflog to inspect or recover commits">Reflog…</button>
     <span class="sepbar"></span>
-    <input id="filter" type="text" placeholder="Filter by message, author, hash…">
+    <input id="filter" type="text" placeholder="Filter loaded… (Enter = full history)">
+    <select id="searchMode" title="Full-history search mode (press Enter in filter)">
+        <option value="grep">Message</option>
+        <option value="author">Author</option>
+        <option value="pickaxe">Code (-S)</option>
+        <option value="path">Path</option>
+    </select>
+    <button id="searchBtn" title="Search entire git history (Enter)">Search</button>
+    <label class="toggle" title="Follow only the first parent on merge commits (--first-parent)">
+        <input id="firstParent" type="checkbox"><span>1st parent</span>
+    </label>
     <select id="scope" title="Limit the graph to one ref"><option value="">All branches</option></select>
     <span class="spacer"></span>
     <span id="branch"></span>
@@ -63,7 +111,10 @@ export class GraphController {
     <span id="count"></span>
 </div>
 <div id="main">
-    <div id="graph"><div id="more"></div></div>
+    <div id="graph" tabindex="0">
+        <div id="viewport"><div id="rows"></div></div>
+        <div id="more"></div>
+    </div>
     <div id="splitter"></div>
     <div id="detail">
         <div id="dmeta" class="meta"><div class="placeholder">Select a commit.</div></div>
@@ -77,9 +128,15 @@ export class GraphController {
 </html>`;
     }
 
+    dispose(): void {
+        this.reloadCtrl?.abort();
+        this.loadMoreCtrl?.abort();
+        this.detailCtrl?.abort();
+    }
+
     setScope(scope: string | undefined): void {
         this.scope = scope;
-        void this.reload();
+        if (this.isReady) { void this.reload(); }
     }
 
     private get pageSize(): number {
@@ -87,8 +144,25 @@ export class GraphController {
         return Math.max(50, size);
     }
 
+    private logOptions(signal: AbortSignal) {
+        return {
+            firstParent: this.firstParent,
+            search: this.searchQuery,
+            searchMode: this.searchMode,
+            signal
+        };
+    }
+
     async reload(): Promise<void> {
+        this.reloadCtrl?.abort();
+        this.loadMoreCtrl?.abort();
+        this.loadMoreCtrl = undefined;
+
+        const ctrl = new AbortController();
+        this.reloadCtrl = ctrl;
+
         const git = await this.resolveGit();
+        if (ctrl.signal.aborted) { return; }
         if (!git) {
             this.webview.postMessage({ type: 'error', message: 'No git repository' });
             return;
@@ -96,72 +170,139 @@ export class GraphController {
         this.loaded = 0;
         try {
             const size = this.pageSize;
-            const [commits, refs, branch] = await Promise.all([
-                git.log(size, this.scope),
-                git.refs(),
-                git.currentBranch()
+            const [commits, refs] = await Promise.all([
+                git.log(size, this.scope, 0, this.logOptions(ctrl.signal)),
+                git.refs(ctrl.signal)
             ]);
+            if (ctrl.signal.aborted) { return; }
+
+            const currentRef = refs.find(r => r.current);
+            const branch = currentRef?.name;
+            this.headHash = currentRef?.hash ?? (await git.resolveCommit('HEAD', ctrl.signal));
+            if (ctrl.signal.aborted) { return; }
+
             this.loaded = commits.length;
             this.webview.postMessage({
                 type: 'refs',
                 refs: refs.map(r => r.name),
                 branch,
-                scope: this.scope ?? ''
+                scope: this.scope ?? '',
+                headHash: this.headHash
             });
             this.webview.postMessage({
                 type: 'commits',
-                commits: commits.map(c => ({ ...c, ago: timeAgo(c.date) })),
-                hasMore: commits.length === size
+                commits: commits.map(toWireCommit),
+                hasMore: commits.length === size,
+                headHash: this.headHash,
+                serverSearch: Boolean(this.searchQuery)
             });
+
+            if (this.pendingReveal) {
+                const target = this.pendingReveal;
+                this.pendingReveal = undefined;
+                this.webview.postMessage({ type: 'reveal', hash: target });
+            }
         } catch (e) {
+            if (isAbortError(e)) { return; }
             const message = (e as Error).message.split('\n')[0];
             this.webview.postMessage({ type: 'error', message });
             vscode.window.showErrorMessage(`Git Storm: ${message}`);
+        } finally {
+            if (this.reloadCtrl === ctrl) { this.reloadCtrl = undefined; }
         }
     }
 
     /** Next page, appended in the webview rather than replacing what is there. */
     private async loadMore(): Promise<void> {
+        if (this.loadMoreCtrl) { return; }
+        const ctrl = new AbortController();
+        this.loadMoreCtrl = ctrl;
+
         const git = await this.resolveGit();
-        if (!git) { return; }
+        if (!git || ctrl.signal.aborted) {
+            if (this.loadMoreCtrl === ctrl) { this.loadMoreCtrl = undefined; }
+            return;
+        }
         try {
             const size = this.pageSize;
-            const commits = await git.log(size, this.scope, this.loaded);
+            const commits = await git.log(size, this.scope, this.loaded, this.logOptions(ctrl.signal));
+            if (ctrl.signal.aborted) { return; }
             this.loaded += commits.length;
             this.webview.postMessage({
                 type: 'commitsAppend',
-                commits: commits.map(c => ({ ...c, ago: timeAgo(c.date) })),
+                commits: commits.map(toWireCommit),
                 hasMore: commits.length === size
             });
         } catch (e) {
+            if (isAbortError(e)) { return; }
             const message = (e as Error).message.split('\n')[0];
             this.webview.postMessage({ type: 'commitsAppend', commits: [], hasMore: false });
             vscode.window.showErrorMessage(`Git Storm: ${message}`);
+        } finally {
+            if (this.loadMoreCtrl === ctrl) { this.loadMoreCtrl = undefined; }
         }
     }
 
     private async sendDetail(hash: string): Promise<void> {
+        this.detailCtrl?.abort();
+        const ctrl = new AbortController();
+        this.detailCtrl = ctrl;
+
         const git = await this.resolveGit();
-        if (!git) { return; }
+        if (!git || ctrl.signal.aborted) { return; }
         try {
-            const d = await git.commitDetail(hash);
+            const d = await git.commitDetail(hash, ctrl.signal);
+            if (ctrl.signal.aborted) { return; }
             this.webview.postMessage({
                 type: 'detail',
                 detail: { ...d, ago: timeAgo(d.date), dateText: new Date(d.date * 1000).toLocaleString() }
             });
-        } catch {
+        } catch (e) {
+            if (isAbortError(e)) { return; }
             // Commit vanished (e.g. reset while selected); the next reload fixes it.
+        } finally {
+            if (this.detailCtrl === ctrl) { this.detailCtrl = undefined; }
         }
     }
 
     async handle(msg: Message): Promise<void> {
-        if (msg.type === 'ready') { return this.reload(); }
+        if (msg.type === 'ready') {
+            this.isReady = true;
+            return this.reload();
+        }
         if (msg.type === 'loadMore') { return this.loadMore(); }
         if (msg.type === 'select' && msg.hash) { return this.sendDetail(msg.hash); }
         if (msg.type === 'scope') {
             this.scope = msg.scope || undefined;
             return this.reload();
         }
+        if (msg.type === 'firstParent') {
+            this.firstParent = Boolean(msg.enabled);
+            return this.reload();
+        }
+        if (msg.type === 'search') {
+            const q = (msg.query ?? '').trim();
+            const mode = msg.mode && VALID_SEARCH_MODES.has(msg.mode) ? msg.mode : 'grep';
+            // If user typed a hex commit hash prefix (7-40 hex chars) and hit Enter,
+            // resolve and jump straight to that commit when it exists.
+            if (q && mode === 'grep' && /^[0-9a-f]{7,40}$/i.test(q)) {
+                const git = await this.resolveGit();
+                const resolved = git ? await git.resolveCommit(q) : undefined;
+                if (resolved) {
+                    if (this.searchQuery) {
+                        this.searchQuery = undefined;
+                        this.pendingReveal = resolved;
+                        return this.reload();
+                    }
+                    this.reveal(resolved);
+                    return;
+                }
+            }
+            this.searchQuery = q || undefined;
+            this.searchMode = mode;
+            return this.reload();
+        }
+
         const git = await this.resolveGit();
         if (!git) { return; }
         if ((msg.type === 'openFile' || msg.type === 'fileAction') && msg.hash && msg.path) {
@@ -174,6 +315,7 @@ export class GraphController {
                 case 'openDiff': return actions.openFileDiff(git, msg.hash, file);
                 case 'openWorking': return actions.openWorkingFile(git, msg.hash, file);
                 case 'openAtCommit': return actions.openFileAtCommit(git, msg.hash, file);
+                case 'restoreFile': return actions.restoreFile(git, msg.hash, file);
                 case 'fileHistory': return actions.showFileHistory(git, file);
                 case 'copyPath': return actions.copyPath(git, file);
             }
@@ -182,8 +324,12 @@ export class GraphController {
         if (msg.type === 'action') { return this.onAction(git, msg.action!, msg.hash, msg.hashes ?? []); }
     }
 
-    /** Select a commit from elsewhere in the extension (a blame annotation). */
+    /** Select a commit from elsewhere in the extension (a blame annotation or HEAD button). */
     reveal(hash: string): void {
+        if (!this.isReady) {
+            this.pendingReveal = hash;
+            return;
+        }
         this.webview.postMessage({ type: 'reveal', hash });
     }
 
@@ -201,15 +347,32 @@ export class GraphController {
             } catch (e) {
                 vscode.window.showErrorMessage(`Git Storm: ${(e as Error).message}`);
             }
-            repoChanged.fire();
+            notifyRepoChanged();
             return;
         }
 
         if (action === 'refresh') { return this.reload(); }
+        if (action === 'jumpHead') {
+            const target = this.headHash ?? await git.resolveCommit('HEAD');
+            if (target) {
+                if (this.searchQuery) {
+                    this.searchQuery = undefined;
+                    this.pendingReveal = target;
+                    await this.reload();
+                } else {
+                    this.reveal(target);
+                }
+            }
+            return;
+        }
+        if (action === 'reflog') { return actions.showReflog(git); }
         if (action === 'stashPush') { return actions.stashPush(git); }
         if (action === 'squash') { return actions.squash(git, hashes); }
         // Single-select posts a one-entry `hashes`, so drop needs no special case.
         if (action === 'drop') { return actions.drop(git, hashes); }
+        if (action === 'compareCommits' && hashes.length === 2) {
+            return actions.compareCommits(git, hashes[1], hashes[0]);
+        }
         if (action === 'copyHashes') { return actions.copyHashes(hashes); }
 
         if (!hash) {
@@ -241,6 +404,8 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
     private controller: GraphController | undefined;
     private view: vscode.WebviewView | undefined;
     private pendingScope: string | undefined;
+    private pendingReveal: string | undefined;
+    private dirty = false;
 
     constructor(
         private readonly extensionPath: string,
@@ -260,22 +425,42 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
         };
         const controller = new GraphController(this.extensionPath, view.webview, this.resolveGit);
         this.controller = controller;
-        view.webview.html = controller.html();
-        view.webview.onDidReceiveMessage(msg => controller.handle(msg));
-
-        const sub = repoChanged.event(() => {
-            if (view.visible) { void controller.reload(); }
-        });
-        view.onDidDispose(() => {
-            sub.dispose();
-            if (this.view === view) { this.view = undefined; }
-            if (this.controller === controller) { this.controller = undefined; }
-        });
+        this.dirty = false;
 
         if (this.pendingScope !== undefined) {
             controller.setScope(this.pendingScope);
             this.pendingScope = undefined;
         }
+        if (this.pendingReveal !== undefined) {
+            controller.reveal(this.pendingReveal);
+            this.pendingReveal = undefined;
+        }
+
+        view.webview.html = controller.html();
+        const msgSub = view.webview.onDidReceiveMessage(msg => controller.handle(msg));
+
+        const repoSub = repoChanged.event(() => {
+            if (view.visible) {
+                this.dirty = false;
+                void controller.reload();
+            } else {
+                this.dirty = true;
+            }
+        });
+        const visSub = view.onDidChangeVisibility(() => {
+            if (view.visible && this.dirty) {
+                this.dirty = false;
+                void controller.reload();
+            }
+        });
+        view.onDidDispose(() => {
+            msgSub.dispose();
+            repoSub.dispose();
+            visSub.dispose();
+            controller.dispose();
+            if (this.view === view) { this.view = undefined; }
+            if (this.controller === controller) { this.controller = undefined; }
+        });
     }
 
     /** Scope the graph to a ref, even if the view has not been created yet. */
@@ -287,17 +472,21 @@ export class GraphViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    /**
-     * Focus the panel and select `hash`. A view created by this call needs its
-     * first load to finish before it can select anything, hence the retry.
-     */
+    /** Focus the panel and select `hash`, queuing cleanly if the view has not initialized yet. */
     async reveal(hash: string): Promise<void> {
-        const existed = this.controller !== undefined;
-        await vscode.commands.executeCommand(`${GraphViewProvider.viewId}.focus`);
-        if (!existed) {
-            await new Promise(resolve => setTimeout(resolve, 400));
+        if (this.controller) {
+            await vscode.commands.executeCommand(`${GraphViewProvider.viewId}.focus`);
+            this.controller.reveal(hash);
+            return;
         }
-        this.controller?.reveal(hash);
+        this.pendingReveal = hash;
+        await vscode.commands.executeCommand(`${GraphViewProvider.viewId}.focus`);
+        const ctrl = this.controller as GraphController | undefined;
+        if (ctrl && this.pendingReveal) {
+            const target = this.pendingReveal;
+            this.pendingReveal = undefined;
+            ctrl.reveal(target);
+        }
     }
 }
 
@@ -320,6 +509,7 @@ export class GraphPanel {
 
     private panel: vscode.WebviewPanel;
     private controller: GraphController;
+    private dirty = false;
 
     private constructor(
         extensionPath: string,
@@ -338,15 +528,29 @@ export class GraphPanel {
         );
         this.panel.iconPath = new vscode.ThemeIcon('git-branch');
         this.controller = new GraphController(extensionPath, this.panel.webview, resolveGit);
-        this.panel.webview.html = this.controller.html();
         if (scope !== undefined) { this.controller.setScope(scope); }
+        this.panel.webview.html = this.controller.html();
 
         const subs = [
             this.panel.webview.onDidReceiveMessage(msg => this.controller.handle(msg)),
-            repoChanged.event(() => this.controller.reload())
+            repoChanged.event(() => {
+                if (this.panel.visible) {
+                    this.dirty = false;
+                    void this.controller.reload();
+                } else {
+                    this.dirty = true;
+                }
+            }),
+            this.panel.onDidChangeViewState(() => {
+                if (this.panel.visible && this.dirty) {
+                    this.dirty = false;
+                    void this.controller.reload();
+                }
+            })
         ];
         this.panel.onDidDispose(() => {
             subs.forEach(s => s.dispose());
+            this.controller.dispose();
             GraphPanel.current = undefined;
         });
     }
