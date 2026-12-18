@@ -4,7 +4,8 @@
 
 const ROW_H = 26;
 const LANE_W = 14;
-const OVERSCAN = 15;
+const OVERSCAN = 16;
+const CHUNK = 8;
 const COLORS = ['#e05252', '#52a7e0', '#6cc24a', '#e0a852', '#a06ce0', '#52e0c4', '#e052a7', '#8a9199'];
 
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -32,10 +33,6 @@ function timeAgo(unixSeconds) {
 /**
  * Assign each commit a lane and work out which lines to draw through its row.
  * `lanes[i]` holds the hash that lane i is currently waiting to draw.
- *
- * `lanes` is carried in and mutated so a later page of commits continues the
- * lanes the previous page left open: laying out a page at a time then gives the
- * same rows as laying out the whole history at once.
  */
 function layout(commits, lanes = []) {
     const n = commits.length;
@@ -56,7 +53,6 @@ function layout(commits, lanes = []) {
                 if (lane < 0) {
                     lane = i;
                 } else {
-                    // Extra lanes waiting on this same commit collapse into `lane`.
                     mergesIn.push(i);
                     lanes[i] = null;
                 }
@@ -131,9 +127,11 @@ const cx = i => i * LANE_W + LANE_W / 2;
 const color = i => COLORS[i % COLORS.length];
 
 function rowSvg(row, maxLanes) {
+    if (row._svg && row._svgLanes === maxLanes) { return row._svg; }
     const w = maxLanes * LANE_W;
     const mid = ROW_H / 2;
     const x = cx(row.lane);
+    const c = color(row.lane);
     let s = `<svg width="${w}" height="${ROW_H}" class="lanes">`;
     const pt = row.passThrough;
     for (let k = 0; k < pt.length; k++) {
@@ -142,10 +140,10 @@ function rowSvg(row, maxLanes) {
         s += `<line x1="${px}" y1="0" x2="${px}" y2="${ROW_H}" stroke="${color(i)}" stroke-width="2"/>`;
     }
     if (row.hasTop) {
-        s += `<line x1="${x}" y1="0" x2="${x}" y2="${mid}" stroke="${color(row.lane)}" stroke-width="2"/>`;
+        s += `<line x1="${x}" y1="0" x2="${x}" y2="${mid}" stroke="${c}" stroke-width="2"/>`;
     }
     if (row.hasBottom) {
-        s += `<line x1="${x}" y1="${mid}" x2="${x}" y2="${ROW_H}" stroke="${color(row.lane)}" stroke-width="2"/>`;
+        s += `<line x1="${x}" y1="${mid}" x2="${x}" y2="${ROW_H}" stroke="${c}" stroke-width="2"/>`;
     }
     const mi = row.mergesIn;
     for (let k = 0; k < mi.length; k++) {
@@ -159,8 +157,15 @@ function rowSvg(row, maxLanes) {
         const px = cx(i);
         s += `<path d="M ${x} ${mid} C ${x} ${ROW_H}, ${px} ${mid}, ${px} ${ROW_H}" fill="none" stroke="${color(i)}" stroke-width="2"/>`;
     }
-    s += `<circle cx="${x}" cy="${mid}" r="4" fill="${color(row.lane)}"/>`;
-    return s + '</svg>';
+    if (row.commit.isWorkingTree) {
+        s += `<circle cx="${x}" cy="${mid}" r="4.5" fill="var(--vscode-editor-background)" stroke="${c}" stroke-width="2" stroke-dasharray="2 1.5"/>`;
+    } else {
+        s += `<circle cx="${x}" cy="${mid}" r="4" fill="${c}"/>`;
+    }
+    s += '</svg>';
+    row._svg = s;
+    row._svgLanes = maxLanes;
+    return s;
 }
 
 function esc(s) {
@@ -181,24 +186,35 @@ function refChips(refs) {
 }
 
 /** Context-menu entries for a commit row. `sep` draws a divider above. */
-function commitMenu(commit) {
+function commitMenu(commit, isHead = false) {
     const isMerge = commit.parents.length > 1;
-    return [
+    const items = [
         { action: 'showChanges', label: 'Show Commit Changes' },
         { action: 'compare', label: 'Compare with Working Tree' },
         { action: 'checkout', label: 'Checkout Commit (detached)', sep: true },
         { action: 'branch', label: 'New Branch from Here…' },
         { action: 'tag', label: 'New Tag…' },
         { action: 'reword', label: 'Edit Commit Message…', sep: true },
-        { action: 'cherryPick', label: 'Cherry-Pick' },
+        { action: 'fixup', label: 'Fold Staged Changes into Commit…' }
+    ];
+    if (isHead) {
+        items.push({ action: 'undoLastCommit', label: 'Undo Commit (Keep Staged)…' });
+    }
+    items.push(
+        { action: 'moveUp', label: 'Move Commit Up' },
+        { action: 'moveDown', label: 'Move Commit Down' },
+        { action: 'cherryPick', label: 'Cherry-Pick', sep: true },
         { action: 'revert', label: isMerge ? 'Revert Merge (keep first parent)' : 'Revert' },
         { action: 'drop', label: 'Drop Commit…', danger: true },
         { action: 'resetSoft', label: 'Reset Branch Here — Soft', sep: true },
         { action: 'resetMixed', label: 'Reset Branch Here — Mixed' },
         { action: 'resetHard', label: 'Reset Branch Here — Hard', danger: true },
         { action: 'copyHash', label: 'Copy Hash', sep: true },
-        { action: 'copyMessage', label: 'Copy Message' }
-    ];
+        { action: 'copyMessage', label: 'Copy Message' },
+        { action: 'copyPatch', label: 'Copy as Patch' },
+        { action: 'savePatch', label: 'Save Patch to File…' }
+    );
+    return items;
 }
 
 /** Context-menu entries when more than one commit is selected. */
@@ -210,8 +226,20 @@ function multiMenu(count) {
     if (count === 2) {
         items.push({ action: 'compareCommits', label: 'Compare Selected Commits', sep: true });
     }
-    items.push({ action: 'copyHashes', label: 'Copy Hashes', sep: true });
+    items.push(
+        { action: 'copyHashes', label: 'Copy Hashes', sep: true },
+        { action: 'copyPatch', label: 'Copy as Patch' },
+        { action: 'savePatch', label: 'Save Patch to File…' }
+    );
     return items;
+}
+
+/** Context-menu entries for the synthetic Uncommitted Changes row. */
+function workingTreeMenu() {
+    return [
+        { action: 'stashPush', label: 'Stash Changes…' },
+        { action: 'discardAll', label: 'Discard All Uncommitted Changes…', danger: true, sep: true }
+    ];
 }
 
 /** Context-menu entries for one changed file in the detail pane. */
@@ -221,7 +249,6 @@ function fileMenu(status) {
         { action: 'openWorking', label: 'Open File in Editor' },
         {
             action: 'openAtCommit',
-            // A deleted file has no content at this commit, only at its parent.
             label: status === 'D' ? 'Open File Before Deletion' : 'Open File at This Commit'
         },
         {
@@ -234,19 +261,10 @@ function fileMenu(status) {
     ];
 }
 
-/**
- * Height for the first of two stacked panes while dragging the divider between
- * them. `start` is the top of the pair, `extent` their combined height.
- */
 function paneSize(pos, start, extent, min = 56, minOther = 56) {
     return Math.max(min, Math.min(pos - start, extent - minOther));
 }
 
-/**
- * Next selection after a click. `index` is the clicked row, `anchor` the row a
- * shift-range extends from. Ctrl/Cmd toggles one row, shift takes a range, a
- * plain click replaces the selection. Returns indices in row order.
- */
 function nextSelection(indices, anchor, index, modifiers) {
     if (modifiers.shift && anchor !== null) {
         const [from, to] = anchor <= index ? [anchor, index] : [index, anchor];
@@ -258,20 +276,15 @@ function nextSelection(indices, anchor, index, modifiers) {
         const next = indices.includes(index)
             ? indices.filter(i => i !== index)
             : [...indices, index].sort((a, b) => a - b);
-        // Deselecting everything would leave nothing to act on; keep the click.
         return next.length ? { indices: next, anchor: index } : { indices: [index], anchor: index };
     }
     return { indices: [index], anchor: index };
 }
 
-const STATUS_LABEL = { A: 'added', M: 'modified', D: 'deleted', R: 'renamed', C: 'copied', T: 'typechange' };
+const STATUS_LABEL = {
+    A: 'added', M: 'modified', D: 'deleted', R: 'renamed', C: 'copied', T: 'typechange', U: 'untracked'
+};
 
-/**
- * Size for the detail pane while dragging the splitter. `vertical` means the
- * panes are stacked, so the pane is sized by height instead of width. Both the
- * pane and the log keep a minimum, and the pane's minimum wins in a container
- * too small to honour both.
- */
 function splitSize(vertical, pos, extent) {
     const [min, minOther] = vertical ? [70, 140] : [180, 260];
     return {
@@ -283,7 +296,7 @@ function splitSize(vertical, pos, extent) {
 
 if (typeof module !== 'undefined') {
     module.exports = {
-        layout, esc, refChips, commitMenu, multiMenu, fileMenu,
+        layout, esc, refChips, commitMenu, multiMenu, fileMenu, workingTreeMenu,
         nextSelection, splitSize, paneSize, visibleRange, timeAgo
     };
 }
@@ -320,23 +333,21 @@ if (typeof acquireVsCodeApi !== 'undefined') {
 
     let commits = [];
     let rows = [];
+    /** Lazily built lowercase search index; empty until local filter is used. */
     let searchText = [];
     let hashToIndex = new Map();
-    /** Filtered commit indices, or null when no local filter is active. */
     let filtered = null;
-    /** Lane state carried between pages so appended rows line up. */
     let laneState = [];
     let maxLanes = 1;
     let hasMore = false;
     let loading = false;
     let serverSearchActive = false;
     let headHash = null;
-    /** Indices into `commits`, in row order. */
+    let hasWorkingTreeRow = false;
     let selection = [];
     let selectionSet = new Set();
     let anchor = null;
     let detail = null;
-    /** Hash the extension asked us to select, still waiting on its page. */
     let pendingReveal = null;
 
     // Virtual scroll window cache
@@ -345,12 +356,11 @@ if (typeof acquireVsCodeApi !== 'undefined') {
     let renderedLanes = -1;
     let scrollRaf = 0;
     let filterTimer = 0;
-
-    // Active menu callback (single delegated click listener)
     let menuCallback = null;
 
     const post = (type, payload) => vscode.postMessage({ type, ...payload });
     const selectedHashes = () => selection.map(i => commits[i]?.hash).filter(Boolean);
+    const realCommitCount = () => (hasWorkingTreeRow ? Math.max(0, commits.length - 1) : commits.length);
     const visibleLength = () => (filtered ? filtered.length : commits.length);
     const commitIndexAt = visPos => (filtered ? filtered[visPos] : visPos);
 
@@ -360,7 +370,13 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         anchor = nextAnchor;
     }
 
-    /** Binary search `commitIdx` in sorted `filtered` array, or direct identity. */
+    function ensureSearchIndex() {
+        for (let i = searchText.length; i < commits.length; i++) {
+            const c = commits[i];
+            searchText.push(`${c.subject} ${c.author} ${c.hash}`.toLowerCase());
+        }
+    }
+
     function visualPosOf(commitIdx) {
         if (!filtered) { return commitIdx; }
         let lo = 0;
@@ -386,6 +402,7 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         maxLanes = 1;
         hasMore = false;
         loading = false;
+        hasWorkingTreeRow = false;
         renderedStart = -1;
         renderedEnd = -1;
         renderedLanes = -1;
@@ -400,14 +417,16 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         const c = row.commit;
         const selected = selectionSet.has(index) ? ' selected' : '';
         const isHead = headHash && c.hash === headHash ? ' head-row' : '';
-        const ago = c.ago !== undefined ? c.ago : timeAgo(c.date);
+        const wtCls = c.isWorkingTree ? ' uncommitted' : '';
+        const ago = c.isWorkingTree ? 'working tree' : (c.ago !== undefined ? c.ago : timeAgo(c.date));
+        const shortHash = c.isWorkingTree ? 'worktree' : c.hash.substring(0, 8);
         return (
-            `<div class="row${selected}${isHead}" data-index="${index}" data-hash="${c.hash}">` +
+            `<div class="row${selected}${isHead}${wtCls}" data-index="${index}" data-hash="${c.hash}">` +
             rowSvg(row, maxLanes) +
             `<span class="subject">${refChips(c.refs)}${esc(c.subject)}</span>` +
             `<span class="author">${esc(c.author)}</span>` +
             `<span class="ago">${esc(ago)}</span>` +
-            `<span class="hash" title="Click to copy">${c.hash.substring(0, 8)}</span>` +
+            `<span class="hash" title="${c.isWorkingTree ? 'Working tree' : 'Click to copy'}">${shortHash}</span>` +
             '</div>'
         );
     }
@@ -427,7 +446,25 @@ if (typeof acquireVsCodeApi !== 'undefined') {
             return;
         }
 
-        const { start, end } = visibleRange(graphEl.scrollTop, graphEl.clientHeight, total);
+        const viewH = graphEl.clientHeight > 0 ? graphEl.clientHeight : 600;
+        const firstVis = Math.floor(Math.max(0, graphEl.scrollTop) / ROW_H);
+        const lastVis = Math.min(total, firstVis + Math.ceil(viewH / ROW_H) + 1);
+
+        // Chunked virtual window: keep rendered slice buffered by OVERSCAN so steady
+        // scrolling only updates the DOM every ~8 rows instead of every single row.
+        if (
+            !force &&
+            maxLanes === renderedLanes &&
+            renderedStart >= 0 &&
+            (firstVis >= renderedStart + 4 || renderedStart === 0) &&
+            (lastVis <= renderedEnd - 4 || renderedEnd === total)
+        ) {
+            return;
+        }
+
+        const start = Math.max(0, Math.floor((firstVis - OVERSCAN) / CHUNK) * CHUNK);
+        const end = Math.min(total, Math.ceil((lastVis + OVERSCAN) / CHUNK) * CHUNK);
+
         if (!force && start === renderedStart && end === renderedEnd && maxLanes === renderedLanes) {
             return;
         }
@@ -474,10 +511,6 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         }
     }
 
-    /**
-     * Ingest one page into memory and update the virtual viewport.
-     * DOM work is strictly O(visible rows), never O(total commits).
-     */
     function appendCommits(page) {
         const start = commits.length;
         const newRows = layout(page, laneState);
@@ -489,7 +522,6 @@ if (typeof acquireVsCodeApi !== 'undefined') {
             commits.push(c);
             rows.push(newRows[i]);
             hashToIndex.set(c.hash, idx);
-            searchText.push(`${c.subject} ${c.author} ${c.hash}`.toLowerCase());
             if (newRows[i].width > maxLanes) {
                 maxLanes = Math.min(newRows[i].width, 20);
             }
@@ -500,6 +532,7 @@ if (typeof acquireVsCodeApi !== 'undefined') {
 
         const q = localQuery();
         if (q) {
+            ensureSearchIndex();
             if (!filtered) { filtered = []; }
             for (let i = start; i < commits.length; i++) {
                 if (searchText[i].includes(q)) { filtered.push(i); }
@@ -520,30 +553,28 @@ if (typeof acquireVsCodeApi !== 'undefined') {
     }
 
     function updateFooter() {
+        const count = realCommitCount();
         moreEl.classList.toggle('clickable', hasMore && !loading);
         moreEl.textContent = loading
             ? 'Loading more commits…'
             : hasMore
-                ? `${commits.length} commits loaded — scroll or click to load more`
-                : commits.length
-                    ? `end of history — ${commits.length} commits`
+                ? `${count} commits loaded — scroll or click to load more`
+                : count
+                    ? `end of history — ${count} commits`
                     : serverSearchActive
                         ? 'no commits matched your search'
                         : '';
     }
 
-    /**
-     * Select a commit asked for from outside (a blame annotation or HEAD button).
-     * It may sit past the loaded pages, so keep paging until it turns up.
-     */
     function tryReveal() {
         if (pendingReveal === null) { return; }
         const i = hashToIndex.get(pendingReveal);
         if (i === undefined) {
-            if (hasMore) {
+            if (hasMore && !loading) {
+                loading = true;
                 countEl.textContent = `looking for ${pendingReveal.substring(0, 8)}…`;
-                requestMore();
-            } else {
+                post('loadUntil', { hash: pendingReveal });
+            } else if (!hasMore) {
                 countEl.textContent = `${pendingReveal.substring(0, 8)} is not in this view`;
                 pendingReveal = null;
             }
@@ -588,14 +619,14 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         if (index < 0) { return; }
         graphEl.focus({ preventScroll: true });
         selectAt(index, { toggle: e.ctrlKey || e.metaKey, shift: e.shiftKey });
-        if (e.target.classList.contains('hash') && commits[index]) {
+        if (e.target.classList.contains('hash') && commits[index] && !commits[index].isWorkingTree) {
             post('action', { action: 'copyHash', hash: commits[index].hash });
         }
     });
 
     graphEl.addEventListener('dblclick', e => {
         const index = rowIndexFromEvent(e);
-        if (index >= 0 && commits[index]) {
+        if (index >= 0 && commits[index] && !commits[index].isWorkingTree) {
             post('action', { action: 'showChanges', hash: commits[index].hash });
         }
     });
@@ -635,18 +666,17 @@ if (typeof acquireVsCodeApi !== 'undefined') {
             return;
         }
 
-        // Do not hijack arrow/text keys while typing in inputs or selects.
         const tag = document.activeElement?.tagName;
         if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') { return; }
 
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
             const textSel = window.getSelection()?.toString();
-            if (!textSel && selection.length > 0) {
+            const hashes = selectedHashes().filter(h => h !== 'UNCOMMITTED');
+            if (!textSel && hashes.length > 0) {
                 e.preventDefault();
-                const hashes = selectedHashes();
                 if (hashes.length === 1) {
                     post('action', { action: 'copyHash', hash: hashes[0] });
-                } else if (hashes.length > 1) {
+                } else {
                     post('action', { action: 'copyHashes', hashes });
                 }
             }
@@ -676,7 +706,7 @@ if (typeof acquireVsCodeApi !== 'undefined') {
             nextVis = total - 1;
         } else if (e.key === 'Enter' && selection.length > 0) {
             e.preventDefault();
-            const hashes = selectedHashes();
+            const hashes = selectedHashes().filter(h => h !== 'UNCOMMITTED');
             if (hashes.length === 1) {
                 post('action', { action: 'showChanges', hash: hashes[0] });
             } else if (hashes.length === 2) {
@@ -710,7 +740,6 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         }
     }
 
-    /** Keep only selections that survived a reload, and never end up with none. */
     function reconcileSelection(previousHashes) {
         const surviving = [];
         for (let i = 0; i < previousHashes.length; i++) {
@@ -741,20 +770,30 @@ if (typeof acquireVsCodeApi !== 'undefined') {
             return;
         }
         const d = detail;
-        const parents = d.parents
-            .map(p => `<a class="link parent" data-hash="${p}">${p.substring(0, 8)}</a>`)
-            .join(' ') || '<span class="dim">none (root commit)</span>';
+        if (d.isWorkingTree) {
+            metaEl.innerHTML = `
+                <div class="dsubject">${esc(d.subject)}</div>
+                <p class="dim">${esc(d.body)}</p>
+                <div class="wt-actions">
+                    <button class="wt-btn" data-wt="stashPush">Stash Changes…</button>
+                    <button class="wt-btn danger" data-wt="discardAll">Discard All…</button>
+                </div>`;
+        } else {
+            const parents = d.parents
+                .map(p => `<a class="link parent" data-hash="${p}">${p.substring(0, 8)}</a>`)
+                .join(' ') || '<span class="dim">none (root commit)</span>';
 
-        metaEl.innerHTML = `
-            <div class="dsubject">${refChips(d.refs)}${esc(d.subject)}</div>
-            ${d.body ? `<pre class="dbody">${esc(d.body)}</pre>` : ''}
-            <dl>
-                <dt>Commit</dt><dd><a class="link" id="dhash">${esc(d.hash)}</a></dd>
-                <dt>Author</dt><dd>${esc(d.author)} &lt;${esc(d.email)}&gt; · ${esc(d.ago)}</dd>
-                ${d.committer !== d.author ? `<dt>Committer</dt><dd>${esc(d.committer)}</dd>` : ''}
-                <dt>Date</dt><dd>${esc(d.dateText)}</dd>
-                <dt>Parents</dt><dd>${parents}</dd>
-            </dl>`;
+            metaEl.innerHTML = `
+                <div class="dsubject">${refChips(d.refs)}${esc(d.subject)}</div>
+                ${d.body ? `<pre class="dbody">${esc(d.body)}</pre>` : ''}
+                <dl>
+                    <dt>Commit</dt><dd><a class="link" id="dhash">${esc(d.hash)}</a></dd>
+                    <dt>Author</dt><dd>${esc(d.author)} &lt;${esc(d.email)}&gt; · ${esc(d.ago)}</dd>
+                    ${d.committer !== d.author ? `<dt>Committer</dt><dd>${esc(d.committer)}</dd>` : ''}
+                    <dt>Date</dt><dd>${esc(d.dateText)}</dd>
+                    <dt>Parents</dt><dd>${parents}</dd>
+                </dl>`;
+        }
 
         let totalAdd = 0;
         let totalDel = 0;
@@ -788,7 +827,6 @@ if (typeof acquireVsCodeApi !== 'undefined') {
                 : '<div class="placeholder">No file changes.</div>');
     }
 
-    // Delegated listeners for detail pane (attached once, never per-file).
     const fileArgsFromEl = el => ({
         hash: detail.hash,
         path: el.dataset.path,
@@ -813,11 +851,24 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         if (!el) { return; }
         e.preventDefault();
         selectFileEl(el);
+        if (detail.isWorkingTree) {
+            showMenu(e.clientX, e.clientY, [
+                { action: 'openDiff', label: 'Open Diff' },
+                { action: 'openWorking', label: 'Open File in Editor' },
+                { action: 'fileHistory', label: 'Show File History', sep: true },
+                { action: 'copyPath', label: 'Copy Path' }
+            ], action => post('fileAction', { action, ...fileArgsFromEl(el) }));
+            return;
+        }
         openFileContextMenu(e.clientX, e.clientY, fileArgsFromEl(el));
     });
     metaEl.addEventListener('click', e => {
         if (!detail) { return; }
         const target = /** @type {HTMLElement} */ (e.target);
+        if (target.dataset && target.dataset.wt) {
+            post('action', { action: target.dataset.wt });
+            return;
+        }
         if (target.id === 'dhash') {
             post('action', { action: 'copyHash', hash: detail.hash });
             return;
@@ -835,12 +886,11 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         }
     });
 
-    /** Summary shown instead of commit details while several rows are selected. */
     function renderMultiDetail() {
-        const picked = selection.map(i => commits[i]).filter(Boolean);
+        const picked = selection.map(i => commits[i]).filter(c => c && !c.isWorkingTree);
         const hint = picked.length === 2
             ? 'Right-click to compare these 2 commits, squash them into one, or drop them.'
-            : 'Right-click to squash them into one or drop them. Squashing needs them consecutive in history, with no merge commit among them.';
+            : 'Right-click to squash them into one or drop them. Uncommitted edits stay untouched.';
         metaEl.innerHTML = `
             <div class="dsubject">${picked.length} commits selected</div>
             <p class="dim">${hint}</p>`;
@@ -855,14 +905,12 @@ if (typeof acquireVsCodeApi !== 'undefined') {
 
     // ------------------------------------------------------------ context menu
 
-    /** Render `items` at (x, y) and post `send(action)` when one is picked. */
     function showMenu(x, y, items, send) {
         menuCallback = send;
         menuEl.innerHTML = items.map(m =>
             `<div class="mi${m.sep ? ' sep' : ''}${m.danger ? ' danger' : ''}" data-action="${m.action}">${esc(m.label)}</div>`
         ).join('');
         menuEl.style.display = 'block';
-        // Keep the menu inside the viewport when opened near an edge.
         const r = menuEl.getBoundingClientRect();
         menuEl.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
         menuEl.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
@@ -878,9 +926,15 @@ if (typeof acquireVsCodeApi !== 'undefined') {
     });
 
     function openMenu(x, y) {
-        const hashes = selectedHashes();
+        const hashes = selectedHashes().filter(h => h !== 'UNCOMMITTED');
+        if (selection.length === 1 && commits[selection[0]]?.isWorkingTree) {
+            showMenu(x, y, workingTreeMenu(), action => post('action', { action }));
+            return;
+        }
         if (hashes.length === 0) { return; }
-        const items = hashes.length > 1 ? multiMenu(hashes.length) : commitMenu(commits[selection[0]]);
+        const c = commits[selection[0]];
+        const isHead = hashes.length === 1 && headHash && hashes[0] === headHash;
+        const items = hashes.length > 1 ? multiMenu(hashes.length) : commitMenu(c, Boolean(isHead));
         showMenu(x, y, items, action => post('action', { action, hash: hashes[0], hashes }));
     }
 
@@ -901,13 +955,14 @@ if (typeof acquireVsCodeApi !== 'undefined') {
     const localQuery = () => (serverSearchActive ? '' : filterEl.value.toLowerCase().trim());
 
     function updateCount() {
+        const total = realCommitCount();
         const scope = hasMore ? ' loaded' : '';
         if (serverSearchActive) {
-            countEl.textContent = `search: ${commits.length}${scope} commits`;
+            countEl.textContent = `search: ${total}${scope} commits`;
         } else if (filtered) {
-            countEl.textContent = `${filtered.length} / ${commits.length}${scope}`;
+            countEl.textContent = `${filtered.length} / ${total}${scope}`;
         } else {
-            countEl.textContent = `${commits.length}${scope} commits`;
+            countEl.textContent = `${total}${scope} commits`;
         }
         updateFooter();
     }
@@ -917,6 +972,7 @@ if (typeof acquireVsCodeApi !== 'undefined') {
         if (!q) {
             filtered = null;
         } else {
+            ensureSearchIndex();
             const next = [];
             for (let i = 0; i < searchText.length; i++) {
                 if (searchText[i].includes(q)) { next.push(i); }
@@ -980,7 +1036,7 @@ if (typeof acquireVsCodeApi !== 'undefined') {
 
     document.querySelectorAll('#toolbar button[data-action]').forEach(b =>
         b.addEventListener('click', () => {
-            const hashes = selectedHashes();
+            const hashes = selectedHashes().filter(h => h !== 'UNCOMMITTED');
             post('action', { action: b.dataset.action, hash: hashes[0], hashes });
         }));
 
@@ -1050,9 +1106,28 @@ if (typeof acquireVsCodeApi !== 'undefined') {
             if (msg.headHash !== undefined) { headHash = msg.headHash; }
             resetGraph();
             hasMore = !!msg.hasMore;
-            appendCommits(msg.commits);
-            // A rewrite (squash, reword, rebase) replaces hashes, so the previous
-            // selection may no longer exist.
+
+            const incoming = msg.commits || [];
+            let page = incoming;
+            if (msg.workingTree && headHash && !serverSearchActive) {
+                const wt = msg.workingTree;
+                const bits = [];
+                if (wt.staged) { bits.push(`${wt.staged} staged`); }
+                if (wt.unstaged) { bits.push(`${wt.unstaged} modified`); }
+                if (wt.untracked) { bits.push(`${wt.untracked} untracked`); }
+                hasWorkingTreeRow = true;
+                page = [{
+                    hash: 'UNCOMMITTED',
+                    parents: [headHash],
+                    author: 'You',
+                    date: Math.floor(Date.now() / 1000),
+                    refs: [],
+                    subject: `Uncommitted changes (${bits.join(', ')})`,
+                    isWorkingTree: true
+                }, ...incoming];
+            }
+
+            appendCommits(page);
             reconcileSelection(previous);
             if (pendingReveal) { tryReveal(); }
         } else if (msg.type === 'commitsAppend') {

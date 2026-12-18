@@ -179,6 +179,36 @@ body {
     font-weight: 600;
 }
 
+.row.uncommitted .subject {
+    font-style: italic;
+    color: var(--vscode-gitDecoration-modifiedResourceForeground, #e0a852);
+}
+
+.wt-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.wt-btn {
+    padding: 4px 10px;
+    border-radius: 3px;
+    border: 1px solid var(--vscode-panel-border);
+    background: var(--vscode-button-secondaryBackground, transparent);
+    color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.wt-btn:hover {
+    background: var(--vscode-toolbar-hoverBackground);
+}
+
+.wt-btn.danger {
+    color: var(--vscode-errorForeground, #e05252);
+}
+
 .row.selected {
     background: var(--vscode-list-activeSelectionBackground);
     color: var(--vscode-list-activeSelectionForeground);
@@ -463,6 +493,7 @@ body {
 .st-M { color: var(--vscode-gitDecoration-modifiedResourceForeground, #e0a852); }
 .st-D { color: var(--vscode-gitDecoration-deletedResourceForeground, #e05252); }
 .st-R { color: var(--vscode-gitDecoration-renamedResourceForeground, #52a7e0); }
+.st-U { color: var(--vscode-gitDecoration-untrackedResourceForeground, #6cc24a); }
 
 .placeholder {
     padding: 4px 14px;

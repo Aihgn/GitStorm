@@ -108,3 +108,22 @@ export function blameHeat(blames: (BlameInfo | undefined)[]): (string | undefine
     }
     return out;
 }
+
+/**
+ * Clean a commit message edited in a multi-line buffer: strips `#` comments,
+ * trims outer whitespace, and ensures a blank line separates line 1 (subject)
+ * from lines 2+ (body) so Git's `%s`/`%b` never collapses newlines into spaces.
+ */
+export function normalizeCommitMessage(raw: string): string {
+    const cleaned = raw
+        .split(/\r?\n/)
+        .filter(line => !line.startsWith('#'))
+        .join('\n')
+        .trim();
+    if (!cleaned) { return ''; }
+    const lines = cleaned.split('\n');
+    if (lines.length > 1 && lines[1].trim() !== '') {
+        return `${lines[0].trimEnd()}\n\n${lines.slice(1).join('\n')}`;
+    }
+    return cleaned;
+}

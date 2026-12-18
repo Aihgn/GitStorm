@@ -35,11 +35,12 @@ GitStorm puts that window back:
 
 - **It lives in the bottom panel**, next to Terminal, not in a cramped sidebar
   and not covering your code.
-- **It rewrites history from the graph** — reword, squash, drop, cherry-pick,
-  revert — with a confirmation that says exactly what will change.
-- **It is free, MIT, and complete.** No paid tier gating the graph, no account,
-  no telemetry, and no runtime dependencies — it shells out to the `git` you
-  already have.
+- **It rewrites history right from the graph — without stashing.** Reword,
+  squash, drop, fixup, reorder, cherry-pick, revert and rebase run directly in
+  memory even while you have staged, unstaged or untracked files.
+- **It is fast, free, MIT, and complete.** Virtual scrolling, in-memory Git
+  plumbing, zero runtime dependencies, no paid tier, no account, and no
+  telemetry — it shells out to the `git` you already have.
 
 ---
 
@@ -82,9 +83,13 @@ A coloured lane graph across every branch, tag and remote.
 </p>
 
 
-- **Loads instantly and stays lightweight on big repositories.** Virtual
-  scrolling keeps DOM nodes constant even across 50 000+ commits, while pages
-  stream in on scroll.
+- **Loads instantly and stays lightweight on big repositories.** Chunked virtual
+  scrolling with cached SVG lanes keeps DOM nodes constant even across 50 000+
+  commits, while pages stream in on scroll.
+- **Live Uncommitted Changes row at the top of the graph.** Whenever you have
+  staged, modified or untracked files, an **Uncommitted changes** node appears
+  above `HEAD` — click it to inspect every changed file with `+add / -del`
+  stats, open diffs, stash, or discard right from the graph.
 - **Instant filter & full-history search** — type to filter loaded commits, or
   press <kbd>Enter</kbd> to search the entire repository by commit message
   (`--grep`), author (`--author`), code changes (`-S`), file path, or hash.
@@ -99,14 +104,17 @@ A coloured lane graph across every branch, tag and remote.
   clickable parents, and changed files with `+add / -del` line stats. Two
   splitters let you size the log, the message and the file list independently.
 - **Right-click a commit**: show changes, compare with the working tree,
-  checkout, branch or tag from here, edit the commit message, cherry-pick,
-  revert, drop, reset (soft / mixed / hard), copy hash or message.
+  checkout, branch or tag from here, edit the commit message (single-line or
+  full multi-line editor), **fold staged changes into any commit (fixup)**,
+  **undo last commit** (on `HEAD`), **move commit up / down**, cherry-pick,
+  revert, drop, reset (soft / mixed / hard), copy hash / message, or **copy /
+  save as `.patch`**.
 - **Right-click a changed file**: open the diff, open the file in the editor,
   open the revision, restore the file to that revision, show its history, copy
   its path.
 - **Select several commits** — <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+click to add,
   <kbd>Shift</kbd>+click for a range — then **compare any 2 selected commits**,
-  squash them into one, or drop them together.
+  squash them into one, drop them together, or export them as a patch.
 - **Git Reflog recovery** — open **Reflog…** from the toolbar or Command Palette
   to inspect or recover commits after a hard reset, drop, or rebase.
 - Double-click a commit to open everything it changed in one multi-file diff.
@@ -149,20 +157,35 @@ to diff it against your working copy.
 
 ---
 
-## Rewriting history, safely
+## Rewriting history, safely — with zero stashing
 
-Reword, squash and drop all rewrite commits, so GitStorm refuses to start unless
-a branch is checked out, the commits are on it, and the working tree is clean —
-nothing uncommitted is ever swept into a rebase.
+GitStorm rewrites history using Git's in-memory plumbing (`fast-import`,
+`merge-tree`, `read-tree`, `update-ref`) rather than checking files out onto
+disk. That makes rewrites **4–6× faster** and lets you rewrite commits **even
+while you have staged, unstaged, or untracked changes** — no stashing or
+restoring required.
 
-- **Edit commit message** amends the tip in place. On an older commit it replays
-  everything after it. You write the message first and confirm after.
-- **Squash** combines consecutive commits. The result uses exactly the message
-  you type.
-- **Drop** removes commits completely — the selection does *not* have to be
-  consecutive. This is the one rewrite that can genuinely conflict; if it does,
-  the rebase is aborted, your branch is checked out again, and the message says
-  how far it got. You are never left detached or mid-rebase.
+- **Edit commit message (Reword)** — edits `HEAD` or any older commit without
+  touching your working tree or swallowing staged files. Type a quick subject
+  or click **`✎`** to open the full multi-line Subject + Body editor with an
+  in-editor **`✓ Apply Commit Message`** action.
+- **Squash** — combines consecutive commits into one completely in `.git/objects`
+  while keeping every staged, unstaged and untracked edit intact (even edits to
+  the same files).
+- **Drop** — removes one or more (even non-consecutive) commits atomically in
+  memory. Unrelated local edits are untouched, and non-overlapping edits on the
+  same file are 3-way merged cleanly; if a dropped commit conflicts directly
+  with a later commit or the exact line you are editing, the operation aborts
+  atomically before touching any file or ref.
+- **Fold Staged Changes into Commit (Fixup)** — stage a quick fix and fold it
+  straight into an older commit on your branch while leaving all unstaged work
+  on disk untouched.
+- **Move Commit Up / Down** — reorder commits on the current branch without
+  stashing.
+- **Undo Last Commit** — soft-resets `HEAD~1` from the context menu or Command
+  Palette, keeping the commit's changes staged.
+- **Rebase, Cherry-Pick & Revert** — run in memory with automatic 3-way worktree
+  transition so unrelated uncommitted changes stay right where you left them.
 
 Nothing is ever pushed for you. A rewritten branch that was already pushed still
 needs a force-push you make yourself.

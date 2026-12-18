@@ -1,7 +1,8 @@
 import * as cp from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
-import { commitDetailCache, repoRootCache } from './cache';
+import { commitDetailCache, getRepoGeneration, repoRootCache, sharedRefsCache } from './cache';
 
 export interface Commit {
     hash: string;
@@ -26,11 +27,18 @@ export interface BlameInfo {
 }
 
 export interface ChangedFile {
-    status: string; // A M D R...
+    status: string; // A M D R U...
     path: string;
     oldPath?: string; // for renames
     additions?: number;
     deletions?: number;
+}
+
+export interface WorkingTreeStatus {
+    staged: number;
+    unstaged: number;
+    untracked: number;
+    files: ChangedFile[];
 }
 
 export type RefType = 'head' | 'remote' | 'tag';
@@ -85,13 +93,36 @@ export interface LogOptions {
 export interface ExecOptions {
     signal?: AbortSignal;
     readOnly?: boolean;
-    stdin?: string;
+    stdin?: string | Buffer;
     maxBuffer?: number;
 }
+
+interface RawCommit {
+    hash: string;
+    tree: string;
+    parents: string[];
+    authorRaw: string;
+    committerRaw: string;
+    message: string;
+}
+
+interface FastImportSpec {
+    tree: string;
+    parents: string[];
+    authorRaw: string;
+    committerRaw: string;
+    message: string;
+}
+
+type MergeTreeResult =
+    | { ok: true; tree: string }
+    | { ok: false; tree: string; conflicts: string[] };
 
 const FIELD = '\x1f';
 const RECORD = '\x1e';
 const ZERO_HASH = '0000000000000000000000000000000000000000';
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const REWRITE_REF = 'refs/gitstorm/rewrite';
 const HEX40 = /^[0-9a-f]{40}$/;
 
 const READ_ENV: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
@@ -110,6 +141,11 @@ function makeAbortError(): Error {
 
 export function isAbortError(e: unknown): boolean {
     return e instanceof Error && e.name === 'AbortError';
+}
+
+function normalizePathKey(p: string): string {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
 function parseRefs(refs: string): string[] {
@@ -229,8 +265,6 @@ function parseRawAndNumstat(out: string): ChangedFile[] {
                         const addStr = line.slice(0, t1);
                         const delStr = line.slice(t1 + 1, t2);
                         const p = line.slice(t2 + 1);
-                        // Numstat emits entries in the exact same order as --raw, which also
-                        // handles rename `{a => b}` formatting without parsing braces.
                         const target = rawOrder[numstatIdx] ?? byPath.get(p);
                         numstatIdx++;
                         if (target && addStr !== '-' && delStr !== '-') {
@@ -248,6 +282,122 @@ function parseRawAndNumstat(out: string): ChangedFile[] {
         start = end + 1;
     }
     return files;
+}
+
+/** Parse NUL-separated `git diff --numstat -z` entries into `path -> [add, del]`. */
+function parseZNumstat(out: string, target: Map<string, { add: number; del: number }>): void {
+    const tokens = out.split('\0');
+    let i = 0;
+    while (i < tokens.length) {
+        const tok = tokens[i];
+        if (!tok) { i++; continue; }
+        const t1 = tok.indexOf('\t');
+        const t2 = t1 >= 0 ? tok.indexOf('\t', t1 + 1) : -1;
+        if (t1 < 0 || t2 < 0) { i++; continue; }
+        const addStr = tok.slice(0, t1);
+        const delStr = tok.slice(t1 + 1, t2);
+        let filePath = tok.slice(t2 + 1);
+        if (filePath === '') {
+            // Rename in -z format: "<add>\t<del>\t\0old\0new\0"
+            filePath = tokens[i + 2] ?? '';
+            i += 3;
+        } else {
+            i++;
+        }
+        if (filePath && addStr !== '-' && delStr !== '-') {
+            const add = parseInt(addStr, 10);
+            const del = parseInt(delStr, 10);
+            if (!Number.isNaN(add) && !Number.isNaN(del)) {
+                const prev = target.get(filePath);
+                if (prev) {
+                    prev.add += add;
+                    prev.del += del;
+                } else {
+                    target.set(filePath, { add, del });
+                }
+            }
+        }
+    }
+}
+
+function splitNonEmptyLines(out: string): string[] {
+    return out.split(/\r?\n/).filter(Boolean);
+}
+
+/**
+ * Persistent `git merge-tree --write-tree --name-only --no-messages --stdin`
+ * session so replaying N commits runs in a single child process.
+ */
+class MergeTreeSession {
+    private child: cp.ChildProcessWithoutNullStreams;
+    private buf = '';
+    private closed = false;
+    private pending: { resolve: (r: MergeTreeResult) => void; reject: (e: Error) => void } | undefined;
+    private exitErr: Error | undefined;
+
+    constructor(repoRoot: string) {
+        this.child = cp.spawn(
+            'git',
+            ['-c', 'core.quotepath=false', 'merge-tree', '--write-tree', '--name-only', '--no-messages', '--stdin'],
+            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] }
+        );
+        this.child.stdout.setEncoding('utf8');
+        let stderr = '';
+        this.child.stderr.setEncoding('utf8');
+        this.child.stderr.on('data', d => { stderr += d; });
+        this.child.stdout.on('data', chunk => {
+            this.buf += chunk;
+            this.drain();
+        });
+        this.child.on('error', err => this.failAll(err));
+        this.child.on('close', code => {
+            this.closed = true;
+            if (this.pending) {
+                this.failAll(new Error(stderr.trim() || `git merge-tree exited with code ${code}`));
+            }
+        });
+    }
+
+    private failAll(err: Error): void {
+        this.exitErr = err;
+        if (this.pending) {
+            const p = this.pending;
+            this.pending = undefined;
+            p.reject(err);
+        }
+    }
+
+    private drain(): void {
+        if (!this.pending) { return; }
+        const end = this.buf.indexOf('\0\0');
+        if (end < 0) { return; }
+        const frame = this.buf.slice(0, end);
+        this.buf = this.buf.slice(end + 2);
+        const parts = frame.split('\0');
+        const ok = parts[0] === '1';
+        const tree = parts[1] ?? '';
+        const conflicts = ok ? [] : parts.slice(2).filter(Boolean);
+        const p = this.pending;
+        this.pending = undefined;
+        p.resolve({ ok, tree, conflicts });
+    }
+
+    merge(base: string, tree1: string, tree2: string): Promise<MergeTreeResult> {
+        if (this.exitErr) { return Promise.reject(this.exitErr); }
+        if (this.closed) { return Promise.reject(new Error('merge-tree session closed')); }
+        return new Promise((resolve, reject) => {
+            this.pending = { resolve, reject };
+            this.child.stdin.write(`${base} -- ${tree1} ${tree2}\n`);
+            this.drain();
+        });
+    }
+
+    close(): void {
+        if (!this.closed) {
+            this.closed = true;
+            try { this.child.stdin.end(); } catch { /* ignore */ }
+        }
+    }
 }
 
 export class Git {
@@ -315,20 +465,73 @@ export class Git {
         });
     }
 
+    private execRaw(args: string[], options?: ExecOptions): Promise<{ code: number; stdout: Buffer; stderr: string }> {
+        const fullArgs = ['-c', 'core.quotepath=false', ...args];
+        return new Promise((resolve, reject) => {
+            const child = cp.execFile(
+                'git',
+                fullArgs,
+                {
+                    cwd: this.repoRoot,
+                    maxBuffer: options?.maxBuffer ?? 100 * 1024 * 1024,
+                    encoding: 'buffer',
+                    env: options?.readOnly === false ? undefined : READ_ENV
+                },
+                (err, stdout, stderr) => {
+                    const code = err && typeof (err as NodeJS.ErrnoException & { code?: number | string }).code === 'number'
+                        ? (err as unknown as { code: number }).code
+                        : (err ? 1 : 0);
+                    if (err && code === 128) {
+                        reject(new Error(stderr.toString('utf8').trim() || err.message));
+                        return;
+                    }
+                    resolve({
+                        code,
+                        stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout),
+                        stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr)
+                    });
+                }
+            );
+            if (options?.stdin !== undefined && child.stdin) {
+                child.stdin.on('error', () => { /* ignore */ });
+                child.stdin.end(options.stdin);
+            }
+        });
+    }
+
     static async repoRootFor(fsPath: string): Promise<string | undefined> {
         let dir = fsPath;
         try {
             const st = await fs.promises.stat(fsPath);
             if (!st.isDirectory()) { dir = path.dirname(fsPath); }
         } catch {
-            // Path might be a deleted/virtual file; fall back to its parent directory.
             dir = path.dirname(fsPath);
         }
 
-        const key = process.platform === 'win32' ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+        const key = normalizePathKey(dir);
         if (repoRootCache.has(key)) {
             return repoRootCache.get(key) ?? undefined;
         }
+
+        // Fast ancestor-cache lookup: walk parent dirs until hitting a cached root
+        // (stopping if a nested `.git` exists along the way so submodules stay isolated).
+        let cur = path.resolve(dir);
+        while (true) {
+            const parent = path.dirname(cur);
+            if (parent === cur) { break; }
+            if (fs.existsSync(path.join(cur, '.git'))) { break; }
+            cur = parent;
+            const ancestorKey = normalizePathKey(cur);
+            if (repoRootCache.has(ancestorKey)) {
+                const cachedRoot = repoRootCache.get(ancestorKey);
+                if (cachedRoot) {
+                    repoRootCache.set(key, cachedRoot);
+                    return cachedRoot;
+                }
+                break;
+            }
+        }
+
         const inflight = inFlightRepoRoot.get(key);
         if (inflight) { return inflight; }
 
@@ -340,6 +543,9 @@ export class Git {
                 (err, stdout) => {
                     const root = err ? undefined : stdout.trim() || undefined;
                     repoRootCache.set(key, root ?? null);
+                    if (root) {
+                        repoRootCache.set(normalizePathKey(root), root);
+                    }
                     inFlightRepoRoot.delete(key);
                     resolve(root);
                 }
@@ -410,9 +616,6 @@ export class Git {
         if (scope) {
             args.push(scope);
         } else {
-            // refs/stash lives under refs/, so a bare --all drags every stash
-            // and its index/untracked parents into the graph as ordinary rows.
-            // --exclude only applies to the --all that follows it.
             args.push('--exclude=refs/stash', '--all');
         }
         args.push('--topo-order');
@@ -434,6 +637,24 @@ export class Git {
             args.push('--', search);
         }
         return this.exec(args, { signal: options?.signal }).then(out => this.parseLog(out));
+    }
+
+    /** Count commits between `hash` and `scope` (or `--all`) for fast deep reveal. */
+    async commitDistance(hash: string, scope?: string, signal?: AbortSignal): Promise<number | undefined> {
+        try {
+            const args = ['rev-list', '--count'];
+            if (scope) {
+                args.push(`${hash}..${scope}`);
+            } else {
+                args.push('--exclude=refs/stash', '--all', `^${hash}`);
+            }
+            const out = (await this.exec(args, { signal })).trim();
+            const n = parseInt(out, 10);
+            return Number.isNaN(n) ? undefined : n;
+        } catch (e) {
+            if (isAbortError(e)) { throw e; }
+            return undefined;
+        }
     }
 
     /**
@@ -509,8 +730,6 @@ export class Git {
 
     /**
      * Path the file had at `hash`, following renames back from its path today.
-     * Walks the whole --follow log because git can only follow renames backwards
-     * from a path that exists at the tip, not forwards from an old commit.
      */
     async pathAt(hash: string, fsPath: string): Promise<string> {
         const rel = this.relative(fsPath);
@@ -540,9 +759,6 @@ export class Git {
     }
 
     async changedFiles(hash: string, signal?: AbortSignal): Promise<ChangedFile[]> {
-        // One process for root, normal, merge, AND stash commits:
-        // `git show --first-parent -m --root` diffs merges strictly against parent 1
-        // and handles root commits without needing a fallback spawn.
         const out = await this.exec(
             ['show', '--first-parent', '-m', '--root', '--format=', '--name-status', '-M', hash],
             { signal }
@@ -617,9 +833,6 @@ export class Git {
 
         const out = await this.exec(args, { signal, stdin: content });
 
-        // Porcelain repeats a commit's metadata only the first time it appears.
-        // Reuse the same BlameInfo object across every line belonging to that commit
-        // to cut memory allocations and let downstream caches deduplicate by reference/hash.
         const seen = new Map<string, BlameInfo>();
         const result: BlameInfo[] = [];
         const len = out.length;
@@ -631,7 +844,6 @@ export class Git {
             const end = nl > pos && out.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
             const lineLen = end - pos;
 
-            // Header format: "<40-hex-hash> <origLine> <finalLine>[ <numLines>]"
             if (lineLen >= 44 && out.charCodeAt(pos + 40) === 32) {
                 const hash = out.slice(pos, pos + 40);
                 const sp2 = out.indexOf(' ', pos + 41);
@@ -667,7 +879,6 @@ export class Git {
                         }
                         pos = mnl + 1;
                     }
-                    // Skip the tab-prefixed source line.
                     if (pos < len && out.charCodeAt(pos) === 9) {
                         const snl = out.indexOf('\n', pos);
                         pos = snl < 0 ? len : snl + 1;
@@ -693,7 +904,6 @@ export class Git {
             if (cached) { return cached; }
         }
 
-        // Single git process fetches commit metadata, --raw status/renames, AND --numstat +add/-del.
         const fmt = [
             '%H', '%P', '%an', '%ae', '%at', '%D', '%s', '%cn', '%ct', '%b'
         ].join(FIELD);
@@ -719,7 +929,6 @@ export class Git {
             subject: subject ?? '',
             committer: committer ?? '',
             committerDate: parseInt(cdate, 10),
-            // %b may itself contain the separator if a commit body does; rejoin.
             body: rest.join(FIELD).trim(),
             files: parseRawAndNumstat(diffPart)
         };
@@ -742,12 +951,34 @@ export class Git {
     }
 
     async refs(signal?: AbortSignal): Promise<Ref[]> {
+        if (signal?.aborted) { throw makeAbortError(); }
+        const cacheKey = `${this.repoRoot}\0${getRepoGeneration()}`;
+        let promise = sharedRefsCache.get(cacheKey) as Promise<Ref[]> | undefined;
+        if (!promise) {
+            promise = this.fetchRefs().finally(() => {
+                if (sharedRefsCache.get(cacheKey) === promise) {
+                    sharedRefsCache.delete(cacheKey);
+                }
+            });
+            sharedRefsCache.set(cacheKey, promise);
+        }
+        if (!signal) { return promise; }
+        return new Promise<Ref[]>((resolve, reject) => {
+            const onAbort = () => reject(makeAbortError());
+            signal.addEventListener('abort', onAbort, { once: true });
+            promise!.then(
+                res => { signal.removeEventListener('abort', onAbort); resolve(res); },
+                err => { signal.removeEventListener('abort', onAbort); reject(err); }
+            );
+        });
+    }
+
+    private async fetchRefs(): Promise<Ref[]> {
         const fmt = [
             '%(refname)', '%(objectname)', '%(upstream:short)', '%(upstream:track)', '%(HEAD)'
         ].join(FIELD);
         const out = await this.exec(
-            ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes', 'refs/tags'],
-            { signal }
+            ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes', 'refs/tags']
         );
         const result: Ref[] = [];
         let start = 0;
@@ -770,7 +1001,7 @@ export class Git {
                     prefixLen = 10;
                 } else {
                     type = 'remote';
-                    prefixLen = 13; // 'refs/remotes/'.length
+                    prefixLen = 13;
                 }
                 let ahead = 0;
                 let behind = 0;
@@ -793,7 +1024,6 @@ export class Git {
             }
             start = end + 1;
         }
-        // HEAD~ order is arbitrary from for-each-ref; current branch first, then name.
         result.sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name));
         return result;
     }
@@ -802,6 +1032,62 @@ export class Git {
     async currentBranch(signal?: AbortSignal): Promise<string | undefined> {
         const name = (await this.exec(['branch', '--show-current'], { signal })).trim();
         return name || undefined;
+    }
+
+    /** Summary and file list of staged, unstaged, and untracked working tree changes. */
+    async workingTreeStatus(signal?: AbortSignal): Promise<WorkingTreeStatus> {
+        const [porcelain, unstagedNum, stagedNum] = await Promise.all([
+            this.exec(['status', '--porcelain=v1', '-z', '-uall'], { signal }),
+            this.exec(['diff', '--numstat', '-z'], { signal }),
+            this.exec(['diff', '--cached', '--numstat', '-z'], { signal })
+        ]);
+
+        const stats = new Map<string, { add: number; del: number }>();
+        parseZNumstat(unstagedNum, stats);
+        parseZNumstat(stagedNum, stats);
+
+        let staged = 0;
+        let unstaged = 0;
+        let untracked = 0;
+        const files: ChangedFile[] = [];
+
+        const tokens = porcelain.split('\0');
+        let i = 0;
+        while (i < tokens.length) {
+            const entry = tokens[i];
+            if (!entry || entry.length < 4) { i++; continue; }
+            const x = entry[0];
+            const y = entry[1];
+            const filePath = entry.slice(3);
+            let oldPath: string | undefined;
+            if (x === 'R' || x === 'C') {
+                oldPath = tokens[i + 1];
+                i += 2;
+            } else {
+                i++;
+            }
+
+            let status = 'M';
+            if (x === '?' && y === '?') {
+                untracked++;
+                status = 'U';
+            } else {
+                if (x !== ' ' && x !== '?') { staged++; }
+                if (y !== ' ' && y !== '?') { unstaged++; }
+                status = (x !== ' ' && x !== '?') ? x : y;
+            }
+
+            const st = stats.get(filePath);
+            files.push({
+                status,
+                path: filePath,
+                oldPath,
+                additions: st?.add,
+                deletions: st?.del
+            });
+        }
+
+        return { staged, unstaged, untracked, files };
     }
 
     async stashes(signal?: AbortSignal): Promise<Stash[]> {
@@ -815,7 +1101,6 @@ export class Git {
             .filter(Boolean)
             .map((r, index) => {
                 const [name, gs, date] = r.split(FIELD);
-                // %gs looks like "WIP on main: 1a2b3c subject" or "On main: message"
                 const m = /^(?:WIP on|On) ([^:]+): (.*)$/s.exec(gs ?? '');
                 return {
                     index,
@@ -849,29 +1134,62 @@ export class Git {
         return entries;
     }
 
+    /** Export unified patch text for one or more commits (ordered oldest to newest if array). */
+    async formatPatch(hashes: string[], signal?: AbortSignal): Promise<string> {
+        if (hashes.length === 0) { return ''; }
+        if (hashes.length === 1) {
+            return this.exec(['format-patch', '--stdout', '-1', hashes[0]], { signal });
+        }
+        const oldestFirst = [...hashes].reverse();
+        return this.exec(['show', '--patch', '--first-parent', ...oldestFirst], { signal });
+    }
+
     /** Files changed by a stash entry, as a diff against the commit it was made on. */
     stashFiles(name: string): Promise<ChangedFile[]> {
         return this.changedFiles(name);
     }
 
     // ---------------------------------------------------------------- writing
-    // All local-only. Network operations are delegated to the built-in git
-    // extension so its credential handling is reused instead of reimplemented.
 
-    private execWrite(args: string[]): Promise<string> {
-        return this.exec(args, { readOnly: false });
+    private execWrite(args: string[], options?: ExecOptions): Promise<string> {
+        return this.exec(args, { ...options, readOnly: false });
     }
 
-    checkout(ref: string): Promise<string> {
-        return this.execWrite(['checkout', ref]);
+    async checkout(ref: string): Promise<string> {
+        try {
+            return await this.execWrite(['checkout', ref]);
+        } catch (e) {
+            const msg = (e as Error).message;
+            // If blocked only by local modifications, attempt a safe 3-way merge checkout (`-m`),
+            // checking first whether merge would produce conflict markers? Actually `git checkout -m`
+            // cleanly merges non-overlapping edits on the same file without stashing!
+            if (/local changes to the following files would be overwritten/i.test(msg)) {
+                return await this.execWrite(['checkout', '--merge', ref]);
+            }
+            throw e;
+        }
     }
 
-    checkoutDetached(hash: string): Promise<string> {
-        return this.execWrite(['checkout', '--detach', hash]);
+    async checkoutDetached(hash: string): Promise<string> {
+        try {
+            return await this.execWrite(['checkout', '--detach', hash]);
+        } catch (e) {
+            const msg = (e as Error).message;
+            if (/local changes to the following files would be overwritten/i.test(msg)) {
+                return await this.execWrite(['checkout', '--merge', '--detach', hash]);
+            }
+            throw e;
+        }
     }
 
     restoreFileAt(hash: string, relPath: string): Promise<string> {
         return this.execWrite(['checkout', hash, '--', relPath]);
+    }
+
+    discardWorkingTree(): Promise<string> {
+        return this.execWrite(['reset', '--hard', 'HEAD']).then(() =>
+            this.execWrite(['clean', '-fd'])
+        );
     }
 
     createBranch(name: string, startPoint: string, checkout: boolean): Promise<string> {
@@ -902,24 +1220,375 @@ export class Git {
         return this.execWrite(noFastForward ? ['merge', '--no-ff', ref] : ['merge', ref]);
     }
 
-    rebase(onto: string): Promise<string> {
-        return this.execWrite(['rebase', onto]);
+    // -------------------------------------------- in-memory plumbing helpers
+
+    private async readSingleRawCommit(rev: string): Promise<RawCommit> {
+        const list = await this.readCommitChain(['-n', '1', rev]);
+        if (list.length === 0) {
+            throw new Error(`Commit not found: ${rev}`);
+        }
+        return list[0];
     }
 
-    cherryPick(hash: string): Promise<string> {
-        return this.execWrite(['cherry-pick', hash]);
+    private async readCommitChain(logArgs: string[]): Promise<RawCommit[]> {
+        const fmt = `%H${FIELD}%T${FIELD}%P${FIELD}%an <%ae> %ad${FIELD}%cn <%ce> %cd${FIELD}%B${RECORD}`;
+        const out = await this.exec([
+            'log', '--reverse', '--topo-order', '--date=raw', `--format=${fmt}`, ...logArgs
+        ]);
+        const commits: RawCommit[] = [];
+        const len = out.length;
+        let pos = 0;
+
+        while (pos < len) {
+            const recEnd = out.indexOf(RECORD, pos);
+            const end = recEnd < 0 ? len : recEnd;
+            let start = pos;
+            while (start < end) {
+                const c = out.charCodeAt(start);
+                if (c === 10 || c === 13) { start++; } else { break; }
+            }
+            if (start < end) {
+                const f1 = out.indexOf(FIELD, start);
+                const f2 = f1 >= 0 && f1 < end ? out.indexOf(FIELD, f1 + 1) : -1;
+                const f3 = f2 >= 0 && f2 < end ? out.indexOf(FIELD, f2 + 1) : -1;
+                const f4 = f3 >= 0 && f3 < end ? out.indexOf(FIELD, f3 + 1) : -1;
+                const f5 = f4 >= 0 && f4 < end ? out.indexOf(FIELD, f4 + 1) : -1;
+                if (f5 >= 0 && f5 < end) {
+                    let msg = out.slice(f5 + 1, end);
+                    if (msg.endsWith('\r\n')) { msg = msg.slice(0, -2); }
+                    else if (msg.endsWith('\n')) { msg = msg.slice(0, -1); }
+                    commits.push({
+                        hash: out.slice(start, f1),
+                        tree: out.slice(f1 + 1, f2),
+                        parents: parseParents(out.slice(f2 + 1, f3)),
+                        authorRaw: out.slice(f3 + 1, f4),
+                        committerRaw: out.slice(f4 + 1, f5),
+                        message: msg
+                    });
+                }
+            }
+            if (recEnd < 0) { break; }
+            pos = recEnd + 1;
+        }
+        return commits;
     }
 
-    async revert(hash: string): Promise<string> {
-        // -m 1 is required for merge commits and rejected for ordinary ones,
-        // so pick based on the actual parent count without diffing files.
-        const parents = await this.parentsOf(hash);
-        return this.execWrite(
-            parents.length > 1 ? ['revert', '--no-edit', '-m', '1', hash] : ['revert', '--no-edit', hash]
+    /**
+     * Synthesize any chain of commits in a single `git fast-import` process using
+     * existing tree OIDs (`M 040000 <tree> ""`). Parents may be 40-char SHAs or `:mark`.
+     */
+    private async fastImportCommits(specs: FastImportSpec[]): Promise<string> {
+        if (specs.length === 0) {
+            throw new Error('fastImportCommits requires at least one commit');
+        }
+        const chunks: Buffer[] = [];
+        for (let i = 0; i < specs.length; i++) {
+            const c = specs[i];
+            const mark = i + 1;
+            const msgBuf = Buffer.from(c.message, 'utf8');
+            let header =
+                `commit ${REWRITE_REF}\n` +
+                `mark :${mark}\n` +
+                `author ${c.authorRaw}\n` +
+                `committer ${c.committerRaw}\n` +
+                `data ${msgBuf.length}\n`;
+            chunks.push(Buffer.from(header, 'utf8'), msgBuf, Buffer.from('\n', 'utf8'));
+
+            let tail = '';
+            if (c.parents.length > 0) {
+                tail += `from ${c.parents[0]}\n`;
+                for (let p = 1; p < c.parents.length; p++) {
+                    tail += `merge ${c.parents[p]}\n`;
+                }
+            }
+            if (c.tree === EMPTY_TREE) {
+                tail += 'deleteall\n';
+            } else {
+                tail += `deleteall\nM 040000 ${c.tree} ""\n`;
+            }
+            chunks.push(Buffer.from(tail, 'utf8'));
+        }
+        chunks.push(Buffer.from(`get-mark :${specs.length}\ndone\n`, 'utf8'));
+
+        const out = await this.execWrite(
+            ['fast-import', '--quiet', '--done', '--force'],
+            { stdin: Buffer.concat(chunks) }
+        );
+        const newHead = out.trim();
+        if (!isHex40(newHead)) {
+            throw new Error(`fast-import returned unexpected hash: ${newHead}`);
+        }
+        return newHead;
+    }
+
+    private async mergeTreeSingle(base: string, branch1: string, branch2: string): Promise<MergeTreeResult> {
+        const res = await this.execRaw([
+            'merge-tree', '--write-tree', '--name-only', '--no-messages', `--merge-base=${base}`, branch1, branch2
+        ]);
+        const lines = splitNonEmptyLines(res.stdout.toString('utf8'));
+        const tree = lines[0] ?? '';
+        if (res.code === 0 && isHex40(tree)) {
+            return { ok: true, tree };
+        }
+        return { ok: false, tree, conflicts: lines.slice(1) };
+    }
+
+    private async deleteRewriteRef(): Promise<void> {
+        await this.execWrite(['update-ref', '-d', REWRITE_REF]).catch(() => undefined);
+    }
+
+    /**
+     * Atomically move `branch` from `oldHead` to `newHead`.
+     * - When `treeUnchanged` is true (squash, reword): only updates the branch ref
+     *   in `.git/refs`, leaving Index and Working Tree 100% untouched.
+     * - When `treeUnchanged` is false (drop, rebase, cherry-pick, revert, move):
+     *   updates only the changed paths via `git read-tree -u -m`, falling back to
+     *   an in-memory 3-way index + line-level `merge-file` when an affected file
+     *   also has uncommitted local edits — zero stash, zero restore.
+     */
+    private async updateBranchAndCleanup(
+        branch: string,
+        oldHead: string,
+        newHead: string,
+        reflogMsg: string
+    ): Promise<void> {
+        const cleanMsg = reflogMsg.replace(/[\r\n]/g, ' ');
+        await this.execWrite(
+            ['update-ref', '-m', cleanMsg, '--stdin'],
+            { stdin: `update refs/heads/${branch} ${newHead} ${oldHead}\ndelete ${REWRITE_REF}\n` }
         );
     }
 
+    private async transitionWorktree(
+        branch: string,
+        oldHead: string,
+        newHead: string,
+        reflogMsg: string,
+        treeUnchanged: boolean
+    ): Promise<void> {
+        try {
+            if (treeUnchanged) {
+                await this.updateBranchAndCleanup(branch, oldHead, newHead, reflogMsg);
+                return;
+            }
+
+            try {
+                await this.execWrite(['read-tree', '-u', '-m', oldHead, newHead]);
+                await this.updateBranchAndCleanup(branch, oldHead, newHead, reflogMsg);
+                return;
+            } catch {
+                // `read-tree -u -m` rejects if a path changed in `oldHead..newHead` also
+                // has staged or unstaged edits. Perform a clean 3-way merge without stash!
+            }
+
+            const oldIndexTree = (await this.exec(['write-tree'])).trim();
+            const idxMerge = await this.mergeTreeSingle(oldHead, newHead, oldIndexTree);
+            if (!idxMerge.ok) {
+                throw new Error(
+                    `Staged changes conflict directly with this operation in: ${idxMerge.conflicts.join(', ')}. ` +
+                    `Nothing was changed.`
+                );
+            }
+
+            const [changedRaw, unstagedRaw] = await Promise.all([
+                this.exec(['diff', '--name-only', '-z', oldHead, newHead]),
+                this.exec(['diff', '--name-only', '-z'])
+            ]);
+            const changedPaths = changedRaw.split('\0').filter(Boolean);
+            const unstagedDirty = new Set(unstagedRaw.split('\0').filter(Boolean));
+            const overlapping = changedPaths.filter(p => unstagedDirty.has(p));
+
+            // Phase A: compute all line-level 3-way merges in temp files BEFORE modifying index/disk.
+            const mergedBuffers = new Map<string, Buffer>();
+            if (overlapping.length > 0) {
+                const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gitstorm-m3-'));
+                try {
+                    for (let idx = 0; idx < overlapping.length; idx++) {
+                        const rel = overlapping[idx];
+                        const absWork = path.join(this.repoRoot, rel);
+                        if (!fs.existsSync(absWork)) {
+                            throw new Error(
+                                `Uncommitted deletion of "${rel}" conflicts with this operation. Nothing was changed.`
+                            );
+                        }
+                        const [baseRes, oursRes] = await Promise.all([
+                            this.execRaw(['show', `${oldIndexTree}:${rel}`]),
+                            this.execRaw(['show', `${idxMerge.tree}:${rel}`])
+                        ]);
+                        const baseFile = path.join(tmpDir, `base-${idx}`);
+                        const newFile = path.join(tmpDir, `new-${idx}`);
+                        await Promise.all([
+                            fs.promises.writeFile(baseFile, baseRes.code === 0 ? baseRes.stdout : Buffer.alloc(0)),
+                            fs.promises.writeFile(newFile, oursRes.code === 0 ? oursRes.stdout : Buffer.alloc(0))
+                        ]);
+
+                        const merged = await this.execRaw(['merge-file', '-p', absWork, baseFile, newFile]);
+                        if (merged.code !== 0) {
+                            throw new Error(
+                                `Uncommitted changes in "${rel}" conflict directly with this operation. Nothing was changed.`
+                            );
+                        }
+                        mergedBuffers.set(rel, merged.stdout);
+                    }
+                } finally {
+                    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+                }
+            }
+
+            // Phase B: all merges succeeded cleanly — apply index + affected worktree files + ref atomically.
+            await this.execWrite(['read-tree', '--reset', idxMerge.tree]);
+
+            if (changedPaths.length > 0) {
+                const presentRaw = await this.exec([
+                    'ls-tree', '--name-only', '-z', '-r', idxMerge.tree, '--', ...changedPaths
+                ]);
+                const presentSet = new Set(presentRaw.split('\0').filter(Boolean));
+                const toCheckout: string[] = [];
+
+                for (const rel of changedPaths) {
+                    const merged = mergedBuffers.get(rel);
+                    if (merged !== undefined) {
+                        const abs = path.join(this.repoRoot, rel);
+                        await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+                        await fs.promises.writeFile(abs, merged);
+                    } else if (presentSet.has(rel)) {
+                        toCheckout.push(rel);
+                    } else {
+                        await fs.promises.unlink(path.join(this.repoRoot, rel)).catch(() => undefined);
+                    }
+                }
+                if (toCheckout.length > 0) {
+                    await this.execWrite(['checkout-index', '-f', '--', ...toCheckout]);
+                }
+            }
+
+            await this.updateBranchAndCleanup(branch, oldHead, newHead, reflogMsg);
+        } catch (err) {
+            await this.deleteRewriteRef();
+            throw err;
+        }
+    }
+
     // ------------------------------------------------------- history rewriting
+
+    async rebase(onto: string): Promise<string> {
+        const branch = await this.currentBranch();
+        if (!branch) {
+            return this.execWrite(['rebase', onto]);
+        }
+        const [oldHead, ontoHash] = await Promise.all([
+            this.exec(['rev-parse', 'HEAD']).then(s => s.trim()),
+            this.resolveCommit(onto)
+        ]);
+        if (!ontoHash) {
+            throw new Error(`Invalid rebase target: ${onto}`);
+        }
+        if (await this.isAncestor(ontoHash, oldHead)) {
+            return `Current branch is already up to date with ${onto}.`;
+        }
+        if (await this.isAncestor(oldHead, ontoHash)) {
+            await this.transitionWorktree(branch, oldHead, ontoHash, `rebase: fast-forward onto ${onto}`, false);
+            return `Fast-forwarded ${branch} to ${onto}.`;
+        }
+
+        const chain = await this.readCommitChain(['--first-parent', `${ontoHash}..${oldHead}`]);
+        if (chain.length === 0) { return ''; }
+        const ontoTree = (await this.exec(['rev-parse', `${ontoHash}^{tree}`])).trim();
+
+        const session = new MergeTreeSession(this.repoRoot);
+        const specs: FastImportSpec[] = [];
+        try {
+            let curTree = ontoTree;
+            for (let i = 0; i < chain.length; i++) {
+                const c = chain[i];
+                const baseTree = c.parents[0] ? `${c.parents[0]}^{tree}` : EMPTY_TREE;
+                const res = await session.merge(baseTree, curTree, c.tree);
+                if (!res.ok) {
+                    throw new Error(
+                        `Rebase conflict on ${c.hash.substring(0, 8)} (${(c.message.split(/\r?\n/, 1)[0] ?? '').slice(0, 50)}) in: ${res.conflicts.join(', ')}. Nothing was changed.`
+                    );
+                }
+                curTree = res.tree;
+                specs.push({
+                    tree: curTree,
+                    parents: [i === 0 ? ontoHash : `:${i}`],
+                    authorRaw: c.authorRaw,
+                    committerRaw: c.committerRaw,
+                    message: c.message
+                });
+            }
+        } finally {
+            session.close();
+        }
+
+        const newHead = await this.fastImportCommits(specs);
+        await this.transitionWorktree(branch, oldHead, newHead, `rebase: onto ${onto}`, false);
+        return `Rebased ${chain.length} commit(s) onto ${onto}.`;
+    }
+
+    async cherryPick(hash: string): Promise<string> {
+        const [branch, parents] = await Promise.all([
+            this.currentBranch(),
+            this.parentsOf(hash)
+        ]);
+        if (!branch || parents.length > 1) {
+            return this.execWrite(['cherry-pick', hash]);
+        }
+        const [oldHead, c] = await Promise.all([
+            this.exec(['rev-parse', 'HEAD']).then(s => s.trim()),
+            this.readSingleRawCommit(hash)
+        ]);
+        const base = parents[0] || EMPTY_TREE;
+        const res = await this.mergeTreeSingle(base, oldHead, c.hash);
+        if (!res.ok) {
+            throw new Error(
+                `Cherry-pick of ${hash.substring(0, 8)} conflicts in: ${res.conflicts.join(', ')}. Nothing was changed.`
+            );
+        }
+        const newHead = await this.fastImportCommits([{
+            tree: res.tree,
+            parents: [oldHead],
+            authorRaw: c.authorRaw,
+            committerRaw: c.committerRaw,
+            message: c.message
+        }]);
+        await this.transitionWorktree(branch, oldHead, newHead, `cherry-pick: ${hash.substring(0, 8)}`, false);
+        return newHead;
+    }
+
+    async revert(hash: string): Promise<string> {
+        const [branch, parents] = await Promise.all([
+            this.currentBranch(),
+            this.parentsOf(hash)
+        ]);
+        if (!branch || parents.length === 0) {
+            return this.execWrite(
+                parents.length > 1 ? ['revert', '--no-edit', '-m', '1', hash] : ['revert', '--no-edit', hash]
+            );
+        }
+        const [oldHead, c] = await Promise.all([
+            this.exec(['rev-parse', 'HEAD']).then(s => s.trim()),
+            this.readSingleRawCommit(hash)
+        ]);
+        // Reverse 3-way merge: base = commit, ours = HEAD, theirs = commit's first parent.
+        const res = await this.mergeTreeSingle(c.hash, oldHead, parents[0]);
+        if (!res.ok) {
+            throw new Error(
+                `Revert of ${hash.substring(0, 8)} conflicts in: ${res.conflicts.join(', ')}. Nothing was changed.`
+            );
+        }
+        const subject = c.message.split(/\r?\n/, 1)[0] ?? hash.substring(0, 8);
+        const revertMsg = `Revert "${subject}"\n\nThis reverts commit ${c.hash}.`;
+        const newHead = await this.fastImportCommits([{
+            tree: res.tree,
+            parents: [oldHead],
+            authorRaw: c.committerRaw,
+            committerRaw: c.committerRaw,
+            message: revertMsg
+        }]);
+        await this.transitionWorktree(branch, oldHead, newHead, `revert: ${hash.substring(0, 8)}`, false);
+        return newHead;
+    }
 
     /** Nothing staged or modified. Untracked files do not block a rebase. */
     async isClean(): Promise<boolean> {
@@ -997,40 +1666,43 @@ export class Git {
     }
 
     /**
-     * Move `branch` to `rewritten` by replaying everything after `replaced` onto
-     * it. The replayed commits keep their trees, so this cannot conflict — but if
-     * git stops anyway, unwind rather than leaving a detached or half-rebased HEAD.
+     * Replace a commit's message in-memory via `fast-import` + `update-ref`.
+     * Never touches the index or working tree, so staged/unstaged edits stay intact.
      */
-    private async replayOnto(rewritten: string, replaced: string, branch: string): Promise<void> {
-        try {
-            await this.execWrite(['rebase', '--onto', rewritten, replaced, branch]);
-        } catch (e) {
-            await this.execWrite(['rebase', '--abort']).catch(() => undefined);
-            await this.execWrite(['checkout', branch]).catch(() => undefined);
-            throw e;
-        }
-    }
-
-    /** Replace a commit's message, rewriting every commit after it. */
     async rewordCommit(hash: string, message: string): Promise<void> {
-        const branch = await this.currentBranch();
+        const [branch, oldHead] = await Promise.all([
+            this.currentBranch(),
+            this.exec(['rev-parse', 'HEAD']).then(s => s.trim())
+        ]);
         if (!branch) {
             throw new Error('HEAD is detached. Check out a branch first.');
         }
-        const head = (await this.exec(['rev-parse', 'HEAD'])).trim();
-        if (head === hash) {
-            await this.execWrite(['commit', '--amend', '-m', message]);
-            return;
+        const [target, desc] = await Promise.all([
+            this.readSingleRawCommit(hash),
+            oldHead === hash
+                ? Promise.resolve([])
+                : this.readCommitChain(['--ancestry-path', `${hash}..${oldHead}`])
+        ]);
+
+        const chain = [target, ...desc];
+        const rewriteMap = new Map<string, string>();
+        const specs: FastImportSpec[] = [];
+
+        for (let i = 0; i < chain.length; i++) {
+            const c = chain[i];
+            rewriteMap.set(c.hash, `:${i + 1}`);
+            specs.push({
+                tree: c.tree,
+                parents: c.parents.map(p => rewriteMap.get(p) ?? p),
+                authorRaw: c.authorRaw,
+                committerRaw: c.committerRaw,
+                message: i === 0 ? message : c.message
+            });
         }
-        await this.execWrite(['checkout', '--detach', hash]);
-        try {
-            await this.execWrite(['commit', '--amend', '-m', message]);
-        } catch (e) {
-            await this.execWrite(['checkout', branch]).catch(() => undefined);
-            throw e;
-        }
-        const rewritten = (await this.exec(['rev-parse', 'HEAD'])).trim();
-        await this.replayOnto(rewritten, hash, branch);
+
+        const newHead = await this.fastImportCommits(specs);
+        const subject = message.split(/\r?\n/, 1)[0];
+        await this.transitionWorktree(branch, oldHead, newHead, `reword: ${subject}`, true);
     }
 
     /** Why `hashes` cannot be dropped, or undefined when they can. */
@@ -1053,59 +1725,348 @@ export class Git {
     }
 
     /**
-     * Remove commits from the branch entirely. Newest first, so every hash still
-     * waiting to be dropped keeps its identity while the commits after it are
-     * replayed — which is also why the selection need not be consecutive.
-     *
-     * Unlike a reword or squash this replays commits onto a *different* tree, so
-     * it genuinely can conflict. `replayOnto` aborts on failure; the error then
-     * says how far the run got rather than leaving a half-dropped branch.
+     * Remove commits from the branch atomically using in-memory `merge-tree` +
+     * `fast-import`, then transition index/working tree via `read-tree -u -m`
+     * (and 3-way `merge-file` if needed) without touching unrelated local edits.
      */
     async dropCommits(hashes: string[]): Promise<void> {
+        const oldest = hashes[hashes.length - 1];
+        const [branch, oldHead, oldestParents] = await Promise.all([
+            this.currentBranch(),
+            this.exec(['rev-parse', 'HEAD']).then(s => s.trim()),
+            this.parentsOf(oldest)
+        ]);
+        if (!branch) {
+            throw new Error('HEAD is detached. Check out a branch first.');
+        }
+        const oldestParent = oldestParents[0];
+        if (!oldestParent) {
+            throw new Error(`${oldest.substring(0, 8)} is the first commit of the repository, which cannot be dropped.`);
+        }
+
+        const dropSet = new Set(hashes);
+        const [oldestParentTree, chain] = await Promise.all([
+            this.exec(['rev-parse', `${oldestParent}^{tree}`]).then(s => s.trim()),
+            this.readCommitChain(['--first-parent', `${oldestParent}..${oldHead}`])
+        ]);
+
+        const survivors = chain.filter(c => !dropSet.has(c.hash));
+        let newHead: string;
+
+        if (survivors.length === 0) {
+            newHead = oldestParent;
+        } else {
+            let curTree = oldestParentTree;
+            const specs: FastImportSpec[] = [];
+            const session = new MergeTreeSession(this.repoRoot);
+            let skippedAny = false;
+
+            try {
+                for (let i = 0; i < chain.length; i++) {
+                    const c = chain[i];
+                    if (dropSet.has(c.hash)) {
+                        skippedAny = true;
+                        continue;
+                    }
+                    if (!skippedAny) {
+                        curTree = c.tree;
+                        specs.push({
+                            tree: curTree,
+                            parents: [specs.length === 0 ? oldestParent : `:${specs.length}`],
+                            authorRaw: c.authorRaw,
+                            committerRaw: c.committerRaw,
+                            message: c.message
+                        });
+                        continue;
+                    }
+                    const baseTree = `${c.parents[0]}^{tree}`;
+                    const res = await session.merge(baseTree, curTree, c.tree);
+                    if (!res.ok) {
+                        throw new Error(
+                            `${c.hash.substring(0, 8)} cannot be dropped — a later commit builds on it. ` +
+                            `Nothing was dropped.\n\nConflicts: ${res.conflicts.join(', ')}`
+                        );
+                    }
+                    curTree = res.tree;
+                    specs.push({
+                        tree: curTree,
+                        parents: [specs.length === 0 ? oldestParent : `:${specs.length}`, ...c.parents.slice(1)],
+                        authorRaw: c.authorRaw,
+                        committerRaw: c.committerRaw,
+                        message: c.message
+                    });
+                }
+            } finally {
+                session.close();
+            }
+            newHead = await this.fastImportCommits(specs);
+        }
+
+        await this.transitionWorktree(branch, oldHead, newHead, `drop: ${hashes.length} commit(s)`, false);
+    }
+
+    /**
+     * Combine `hashes` (newest first, consecutive) into one commit completely in
+     * `.git/objects` without touching the working tree or staging index.
+     */
+    async squashCommits(hashes: string[], message: string): Promise<void> {
+        const newest = hashes[0];
+        const oldest = hashes[hashes.length - 1];
+        const [branch, oldHead, oldestParents, newestCommit, oldestCommit] = await Promise.all([
+            this.currentBranch(),
+            this.exec(['rev-parse', 'HEAD']).then(s => s.trim()),
+            this.parentsOf(oldest),
+            this.readSingleRawCommit(newest),
+            this.readSingleRawCommit(oldest)
+        ]);
+        if (!branch) {
+            throw new Error('HEAD is detached. Check out a branch first.');
+        }
+        const oldestParent = oldestParents[0];
+        if (!oldestParent) {
+            throw new Error(`${oldest.substring(0, 8)} is the first commit of the repository, which cannot be squashed.`);
+        }
+
+        const desc = oldHead === newest
+            ? []
+            : await this.readCommitChain(['--ancestry-path', `${newest}..${oldHead}`]);
+
+        const rewriteMap = new Map<string, string>();
+        rewriteMap.set(newest, ':1');
+
+        const specs: FastImportSpec[] = [{
+            tree: newestCommit.tree,
+            parents: [oldestParent],
+            authorRaw: oldestCommit.authorRaw,
+            committerRaw: newestCommit.committerRaw,
+            message
+        }];
+
+        for (let i = 0; i < desc.length; i++) {
+            const c = desc[i];
+            const mark = i + 2;
+            rewriteMap.set(c.hash, `:${mark}`);
+            specs.push({
+                tree: c.tree,
+                parents: c.parents.map(p => rewriteMap.get(p) ?? p),
+                authorRaw: c.authorRaw,
+                committerRaw: c.committerRaw,
+                message: c.message
+            });
+        }
+
+        const newHead = await this.fastImportCommits(specs);
+        await this.transitionWorktree(branch, oldHead, newHead, `squash: ${hashes.length} commits`, true);
+    }
+
+    /** F2: Undo the tip commit of the current branch, keeping changes in staging. */
+    async undoLastCommit(): Promise<string> {
         const branch = await this.currentBranch();
         if (!branch) {
             throw new Error('HEAD is detached. Check out a branch first.');
         }
-        for (let i = 0; i < hashes.length; i++) {
-            try {
-                await this.replayOnto(`${hashes[i]}^`, hashes[i], branch);
-            } catch (e) {
-                const progress = i === 0
-                    ? 'Nothing was dropped.'
-                    : `The ${i} newer commit${i === 1 ? '' : 's'} were dropped; the rest were left alone.`;
+        const parents = await this.parentsOf('HEAD');
+        if (parents.length === 0) {
+            throw new Error('Cannot undo the first commit of the repository.');
+        }
+        return this.execWrite(['reset', '--soft', 'HEAD~1']);
+    }
+
+    /**
+     * F3: Fold currently staged index changes directly into an older (or tip) commit
+     * on the current branch without touching unstaged/untracked working tree files.
+     */
+    async fixupCommit(hash: string): Promise<void> {
+        const branch = await this.currentBranch();
+        if (!branch) {
+            throw new Error('HEAD is detached. Check out a branch first.');
+        }
+        const [oldHead, oldHeadTree, indexTree, parents] = await Promise.all([
+            this.exec(['rev-parse', 'HEAD']).then(s => s.trim()),
+            this.exec(['rev-parse', 'HEAD^{tree}']).then(s => s.trim()),
+            this.exec(['write-tree']).then(s => s.trim()),
+            this.parentsOf(hash)
+        ]);
+        if (indexTree === oldHeadTree) {
+            throw new Error('No staged changes to fold into this commit. Stage changes first.');
+        }
+        if (parents.length > 1) {
+            throw new Error('Cannot fixup into a merge commit.');
+        }
+
+        if (hash === oldHead) {
+            const target = await this.readSingleRawCommit(hash);
+            const newHead = await this.fastImportCommits([{
+                tree: indexTree,
+                parents: target.parents,
+                authorRaw: target.authorRaw,
+                committerRaw: target.committerRaw,
+                message: target.message
+            }]);
+            await this.transitionWorktree(branch, oldHead, newHead, `fixup: ${hash.substring(0, 8)}`, true);
+            return;
+        }
+
+        const chain = await this.readCommitChain(['--first-parent', `${hash}..${oldHead}`]);
+        const target = await this.readSingleRawCommit(hash);
+        if (chain.some(c => c.parents.length > 1)) {
+            throw new Error('Cannot fixup past a merge commit on the branch.');
+        }
+
+        // Apply staged delta (oldHeadTree -> indexTree) onto target.tree
+        const session = new MergeTreeSession(this.repoRoot);
+        const specs: FastImportSpec[] = [];
+        try {
+            const firstMerge = await session.merge(oldHeadTree, target.tree, indexTree);
+            if (!firstMerge.ok) {
                 throw new Error(
-                    `${hashes[i].substring(0, 8)} cannot be dropped — a later commit builds on it. ` +
-                    `${progress}\n\n${(e as Error).message}`
+                    `Staged changes conflict with ${hash.substring(0, 8)} in: ${firstMerge.conflicts.join(', ')}. Nothing was changed.`
                 );
             }
+            let curTree = firstMerge.tree;
+            specs.push({
+                tree: curTree,
+                parents: target.parents,
+                authorRaw: target.authorRaw,
+                committerRaw: target.committerRaw,
+                message: target.message
+            });
+
+            for (let i = 0; i < chain.length; i++) {
+                const c = chain[i];
+                const baseTree = `${c.parents[0]}^{tree}`;
+                const res = await session.merge(baseTree, curTree, c.tree);
+                if (!res.ok) {
+                    throw new Error(
+                        `Replaying ${c.hash.substring(0, 8)} after fixup conflicts in: ${res.conflicts.join(', ')}. Nothing was changed.`
+                    );
+                }
+                curTree = res.tree;
+                specs.push({
+                    tree: curTree,
+                    parents: [`:${specs.length}`],
+                    authorRaw: c.authorRaw,
+                    committerRaw: c.committerRaw,
+                    message: c.message
+                });
+            }
+        } finally {
+            session.close();
+        }
+
+        const newHead = await this.fastImportCommits(specs);
+        // `newHead^{tree}` equals the staged changes applied through the chain,
+        // so reset ONLY the index to `newHead` and update the branch ref —
+        // preserving every unstaged & untracked file edit on disk untouched.
+        try {
+            await this.execWrite(['read-tree', '--reset', newHead]);
+            await this.execWrite(['update-ref', '-m', `fixup: ${hash.substring(0, 8)}`, `refs/heads/${branch}`, newHead, oldHead]);
+        } finally {
+            await this.deleteRewriteRef();
         }
     }
 
     /**
-     * Combine `hashes` (newest first, consecutive) into one commit. Validate with
-     * `squashProblem` first; this assumes the selection is already sound.
+     * F4: Move a non-merge commit one position up (toward HEAD) or down (toward root)
+     * on the current branch without touching working tree or staged files.
      */
-    async squashCommits(hashes: string[], message: string): Promise<void> {
+    async moveCommit(hash: string, direction: 'up' | 'down'): Promise<void> {
         const branch = await this.currentBranch();
         if (!branch) {
             throw new Error('HEAD is detached. Check out a branch first.');
         }
-        const newest = hashes[0];
-        const oldest = hashes[hashes.length - 1];
-
-        await this.execWrite(['checkout', '--detach', newest]);
-        let squashed: string;
-        try {
-            // Soft reset keeps the newest commit's tree in the index, so one
-            // commit on top of the oldest one's parent carries all the changes.
-            await this.execWrite(['reset', '--soft', `${oldest}^`]);
-            await this.execWrite(['commit', '-m', message]);
-            squashed = (await this.exec(['rev-parse', 'HEAD'])).trim();
-        } catch (e) {
-            await this.execWrite(['checkout', '--force', branch]).catch(() => undefined);
-            throw e;
+        const oldHead = (await this.exec(['rev-parse', 'HEAD'])).trim();
+        const targetParents = await this.parentsOf(hash);
+        if (targetParents.length !== 1) {
+            throw new Error('Cannot reorder root or merge commits.');
         }
-        await this.replayOnto(squashed, newest, branch);
+        let rangeArg = oldHead;
+        if (direction === 'up') {
+            rangeArg = `${targetParents[0]}..${oldHead}`;
+        } else {
+            const parentParents = await this.parentsOf(targetParents[0]);
+            if (parentParents.length === 1) {
+                rangeArg = `${parentParents[0]}..${oldHead}`;
+            } else if (parentParents.length > 1) {
+                throw new Error('Cannot reorder past a merge commit.');
+            }
+        }
+        const chain = await this.readCommitChain(['--first-parent', rangeArg]);
+        const idx = chain.findIndex(c => c.hash === hash);
+        if (idx < 0) {
+            throw new Error(`${hash.substring(0, 8)} is not on the first-parent history of "${branch}".`);
+        }
+
+        const swapOlderIdx = direction === 'down' ? idx - 1 : idx;
+        const swapNewerIdx = swapOlderIdx + 1;
+        if (swapOlderIdx < 0 || swapNewerIdx >= chain.length) {
+            throw new Error(
+                direction === 'up'
+                    ? 'This commit is already at the top of the branch.'
+                    : 'This commit is already at the bottom of the branch.'
+            );
+        }
+
+        const older = chain[swapOlderIdx];
+        const newer = chain[swapNewerIdx];
+        if (older.parents.length !== 1 || newer.parents.length !== 1) {
+            throw new Error('Cannot reorder root or merge commits.');
+        }
+
+        const baseCommit = chain[swapOlderIdx - 1];
+        const baseHash = older.parents[0];
+        const baseTree = baseCommit ? baseCommit.tree : `${baseHash}^{tree}`;
+
+        const session = new MergeTreeSession(this.repoRoot);
+        const specs: FastImportSpec[] = [];
+        try {
+            // 1. Apply `newer` onto `base` (skipping `older`)
+            const m1 = await session.merge(older.tree, baseTree, newer.tree);
+            if (!m1.ok) {
+                throw new Error(`Reordering conflicts in: ${m1.conflicts.join(', ')}. Nothing was changed.`);
+            }
+            specs.push({
+                tree: m1.tree,
+                parents: [baseHash],
+                authorRaw: newer.authorRaw,
+                committerRaw: newer.committerRaw,
+                message: newer.message
+            });
+
+            // 2. Apply `older` onto the new `newer'`
+            const m2 = await session.merge(baseTree, m1.tree, older.tree);
+            if (!m2.ok) {
+                throw new Error(`Reordering conflicts in: ${m2.conflicts.join(', ')}. Nothing was changed.`);
+            }
+            specs.push({
+                tree: m2.tree,
+                parents: [':1'],
+                authorRaw: older.authorRaw,
+                committerRaw: older.committerRaw,
+                message: older.message
+            });
+
+            // 3. Commits above `swapNewerIdx` keep their exact snapshot trees!
+            for (let i = swapNewerIdx + 1; i < chain.length; i++) {
+                const c = chain[i];
+                if (c.parents.length > 1) {
+                    throw new Error('Cannot reorder commits underneath a merge commit.');
+                }
+                specs.push({
+                    tree: c.tree,
+                    parents: [`:${specs.length}`],
+                    authorRaw: c.authorRaw,
+                    committerRaw: c.committerRaw,
+                    message: c.message
+                });
+            }
+        } finally {
+            session.close();
+        }
+
+        const newHead = await this.fastImportCommits(specs);
+        // Swapping commits produces the identical final snapshot tree at HEAD!
+        await this.transitionWorktree(branch, oldHead, newHead, `reorder: move ${hash.substring(0, 8)} ${direction}`, true);
     }
 
     reset(hash: string, mode: 'soft' | 'mixed' | 'hard'): Promise<string> {

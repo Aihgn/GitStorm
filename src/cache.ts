@@ -95,6 +95,7 @@ export function getRepoGeneration(): number {
 export function bumpRepoGeneration(): number {
     repoGen++;
     blameFileCache.clear();
+    sharedRefsCache.clear();
     return repoGen;
 }
 
@@ -111,12 +112,16 @@ export const fileContentCache = new LruCache<string, string>({
     sizeOf: s => s.length * 2
 });
 
-/** Shared whole-file blame cache between InlineBlame and BlameAnnotations. */
+/** Shared whole-file blame cache between InlineBlame and BlameAnnotations (clean and dirty buffers). */
 export const blameFileCache = new LruCache<string, BlameCacheEntry<unknown>>({ maxEntries: 16 });
+
+/** Coalesced refs() promise cache per `${repoRoot}\0${generation}` so Repo Tree & Graph share one spawn. */
+export const sharedRefsCache = new Map<string, Promise<unknown>>();
 
 export function clearAllCaches(): void {
     repoRootCache.clear();
     commitDetailCache.clear();
     fileContentCache.clear();
     blameFileCache.clear();
+    sharedRefsCache.clear();
 }

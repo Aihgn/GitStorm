@@ -12,6 +12,8 @@ export interface AnnotationState {
 
 /** Clean files up to this line count are blamed once and cached for 0ms cursor movement. */
 const MAX_WHOLE_FILE_BLAME_LINES = 4000;
+/** Dirty buffers up to this line count also cache whole-file blame per `doc.version`. */
+const MAX_DIRTY_WHOLE_FILE_BLAME_LINES = 2500;
 
 export class InlineBlame implements vscode.Disposable {
     private decoration = vscode.window.createTextEditorDecorationType({
@@ -90,7 +92,6 @@ export class InlineBlame implements vscode.Disposable {
     }
 
     private getCachedBlame(doc: vscode.TextDocument): BlameInfo[] | undefined {
-        if (doc.isDirty) { return undefined; }
         const entry = blameFileCache.get(doc.uri.fsPath) as BlameCacheEntry<BlameInfo> | undefined;
         if (entry && entry.version === doc.version && entry.generation === getRepoGeneration()) {
             return entry.lines;
@@ -136,10 +137,15 @@ export class InlineBlame implements vscode.Disposable {
             const git = Git.forRoot(root);
             let blame: BlameInfo | undefined;
 
-            if (!doc.isDirty && doc.lineCount <= MAX_WHOLE_FILE_BLAME_LINES) {
+            const canCacheWhole = doc.isDirty
+                ? doc.lineCount <= MAX_DIRTY_WHOLE_FILE_BLAME_LINES
+                : doc.lineCount <= MAX_WHOLE_FILE_BLAME_LINES;
+
+            if (canCacheWhole) {
                 const version = doc.version;
                 const generation = getRepoGeneration();
-                const lines = await git.blameFile(doc.uri.fsPath, undefined, ctrl.signal);
+                const content = doc.isDirty ? doc.getText() : undefined;
+                const lines = await git.blameFile(doc.uri.fsPath, content, ctrl.signal);
                 if (ctrl.signal.aborted) { return; }
                 blameFileCache.set(doc.uri.fsPath, { version, generation, lines });
                 blame = lines[line];

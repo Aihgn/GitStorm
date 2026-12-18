@@ -1,6 +1,6 @@
 // Build a throwaway repository that photographs well.
 //
-//   node scripts/make-demo-repo.js [outDir] [--force]
+//   node scripts/make-demo-repo.js [outDir] [--force] [--test-cases]
 //
 // Produces a small fake web app with the things a screenshot needs and this
 // project's own history lacks: several branches alive at once, merges, tags, an
@@ -16,6 +16,7 @@ const path = require('path');
 
 const args = process.argv.slice(2);
 const force = args.includes('--force');
+const testCases = args.includes('--test-cases');
 const OUT = path.resolve(args.find(a => !a.startsWith('--')) ?? path.join(os.homedir(), 'Desktop', 'gitstorm-demo'));
 const ORIGIN = `${OUT}-origin.git`;
 
@@ -331,6 +332,61 @@ function build() {
     git('stash', 'push', '-q', '-u', '-m', 'wip: session revocation tests');
 
     git('fetch', '-q', 'origin');
+
+    if (testCases) {
+        // Test scenarios for v0.8.0: Unicode paths, dirty-tree rewrites (reword,
+        // squash, drop + 3-way merge), fixup, move up/down, undo, patch, and F1.
+        write('docs/hướng-dẫn.md', '# Hướng dẫn nhanh\n\nKiểm tra đường dẫn Unicode.\n');
+        commit('docs: add Vietnamese guide', 'nova', 1);
+
+        write('src/config.js', 'module.exports = {\n    port: 3000,\n    env: \'dev\'\n};\n');
+        commit('feat(demo): step 1 — add config loader', 'nova', 1);
+
+        write('src/banner.js',
+            '// Aurora Banner\n' +
+            'function banner(name) {\n' +
+            '    return `=== ${name} ===`;\n' +
+            '}\n' +
+            'module.exports = { banner };\n' +
+            '// Footer: v1\n');
+        commit('feat(demo): step 2 — add banner helper', 'zephyr', 1);
+
+        // Modifies ONLY line 1 of src/banner.js (safe 3-way drop while line 6 is dirty)
+        write('src/banner.js',
+            '// Aurora Banner (beta)\n' +
+            'function banner(name) {\n' +
+            '    return `=== ${name} ===`;\n' +
+            '}\n' +
+            'module.exports = { banner };\n' +
+            '// Footer: v1\n');
+        commit('wip(demo): step 3 — tweak banner header', 'zephyr', 1);
+
+        write('src/debug.js', 'console.log(\'debug\');\n');
+        commit('wip(demo): step 4 — add debug log', 'quill', 1);
+
+        write('src/debug.js', 'console.log(\'debug\');\n// temp comment for squash test\n');
+        commit('wip(demo): step 4b — temp comment', 'quill', 1);
+
+        write('src/health.js', 'module.exports = () => ({ ok: true });\n');
+        commit('feat(demo): step 5 — add health endpoint', 'nova', 1);
+
+        // Intentionally leave 3 uncommitted states simultaneously:
+        // 1. Staged (ready for Fixup test & verifies HEAD reword doesn't swallow it)
+        write('src/config.js', 'module.exports = {\n    port: 3000,\n    env: \'dev\',\n    timeout: 5000\n};\n');
+        git('add', 'src/config.js');
+
+        // 2. Unstaged on line 6 of src/banner.js (same file as step 3, different line!)
+        write('src/banner.js',
+            '// Aurora Banner (beta)\n' +
+            'function banner(name) {\n' +
+            '    return `=== ${name} ===`;\n' +
+            '}\n' +
+            'module.exports = { banner };\n' +
+            '// Footer: v1 (local unstaged edit)\n');
+
+        // 3. Untracked file
+        write('notes-untracked.txt', '// Untracked note — should never be touched by rewrites\n');
+    }
 
     const log = git('log', '--oneline', '--all').trim().split('\n').length;
     const status = git('status', '--porcelain').trim();

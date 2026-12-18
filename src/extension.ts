@@ -13,17 +13,23 @@ import * as actions from './actions';
 /** Repo for the active editor, falling back to the first workspace folder. */
 async function resolveGit(quiet = false): Promise<Git | undefined> {
     const active = vscode.window.activeTextEditor?.document.uri;
-    const start =
-        active?.scheme === 'file'
-            ? active.fsPath
-            : vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!start) {
-        if (!quiet) { vscode.window.showWarningMessage('Git Storm: no folder open.'); }
-        return undefined;
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    let root: string | undefined;
+
+    if (active?.scheme === 'file') {
+        root = await Git.repoRootFor(active.fsPath);
     }
-    const root = await Git.repoRootFor(start);
+    if (!root && workspaceRoot) {
+        root = await Git.repoRootFor(workspaceRoot);
+    }
     if (!root) {
-        if (!quiet) { vscode.window.showWarningMessage('Git Storm: not a git repository.'); }
+        if (!quiet) {
+            vscode.window.showWarningMessage(
+                active?.scheme === 'file' || workspaceRoot
+                    ? 'Git Storm: not a git repository.'
+                    : 'Git Storm: no folder open.'
+            );
+        }
         return undefined;
     }
     return Git.forRoot(root);
@@ -33,7 +39,7 @@ async function resolveGit(quiet = false): Promise<Git | undefined> {
 function watchRefs(context: vscode.ExtensionContext): void {
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
         const watcher = vscode.workspace.createFileSystemWatcher(
-            new vscode.RelativePattern(folder, '.git/{HEAD,ORIG_HEAD,refs/**,packed-refs}')
+            new vscode.RelativePattern(folder, '.git/{HEAD,ORIG_HEAD,index,refs/**,packed-refs}')
         );
         const fire = () => scheduleRepoChanged(250);
         watcher.onDidChange(fire);
@@ -115,6 +121,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.commands.registerCommand('gitstorm.copyCommitHash', (hash: string) =>
             hash ? actions.copyHash(hash) : undefined),
         vscode.commands.registerCommand('gitstorm.showReflog', withGit(git => actions.showReflog(git))),
+        vscode.commands.registerCommand('gitstorm.undoLastCommit', withGit(git => actions.undoLastCommit(git))),
 
         // -------------------------------------------------------- annotations
         vscode.commands.registerCommand('gitstorm.toggleBlame', () => blame.toggle()),

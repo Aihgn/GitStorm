@@ -9,6 +9,7 @@ interface Message {
     type:
         | 'ready'
         | 'loadMore'
+        | 'loadUntil'
         | 'select'
         | 'action'
         | 'openFile'
@@ -170,9 +171,11 @@ export class GraphController {
         this.loaded = 0;
         try {
             const size = this.pageSize;
-            const [commits, refs] = await Promise.all([
+            const wantWt = !this.searchQuery;
+            const [commits, refs, wt] = await Promise.all([
                 git.log(size, this.scope, 0, this.logOptions(ctrl.signal)),
-                git.refs(ctrl.signal)
+                git.refs(ctrl.signal),
+                wantWt ? git.workingTreeStatus(ctrl.signal).catch(() => undefined) : Promise.resolve(undefined)
             ]);
             if (ctrl.signal.aborted) { return; }
 
@@ -180,6 +183,13 @@ export class GraphController {
             const branch = currentRef?.name;
             this.headHash = currentRef?.hash ?? (await git.resolveCommit('HEAD', ctrl.signal));
             if (ctrl.signal.aborted) { return; }
+
+            const showWt = Boolean(
+                wt && wt.files.length > 0 && this.headHash && (!this.scope || this.scope === branch)
+            );
+            const workingTree = showWt && wt
+                ? { staged: wt.staged, unstaged: wt.unstaged, untracked: wt.untracked, filesCount: wt.files.length }
+                : null;
 
             this.loaded = commits.length;
             this.webview.postMessage({
@@ -194,7 +204,8 @@ export class GraphController {
                 commits: commits.map(toWireCommit),
                 hasMore: commits.length === size,
                 headHash: this.headHash,
-                serverSearch: Boolean(this.searchQuery)
+                serverSearch: Boolean(this.searchQuery),
+                workingTree
             });
 
             if (this.pendingReveal) {
@@ -243,6 +254,39 @@ export class GraphController {
         }
     }
 
+    /** Fast deep reveal: jump straight to `hash` in one batch instead of paging 500 at a time. */
+    private async loadUntil(hash: string): Promise<void> {
+        if (this.loadMoreCtrl) { return; }
+        const ctrl = new AbortController();
+        this.loadMoreCtrl = ctrl;
+
+        const git = await this.resolveGit();
+        if (!git || ctrl.signal.aborted) {
+            if (this.loadMoreCtrl === ctrl) { this.loadMoreCtrl = undefined; }
+            return;
+        }
+        try {
+            const dist = await git.commitDistance(hash, this.scope, ctrl.signal);
+            if (ctrl.signal.aborted) { return; }
+            const batch = dist === undefined
+                ? this.pageSize
+                : Math.min(5000, Math.max(this.pageSize, dist - this.loaded + 50));
+            const commits = await git.log(batch, this.scope, this.loaded, this.logOptions(ctrl.signal));
+            if (ctrl.signal.aborted) { return; }
+            this.loaded += commits.length;
+            this.webview.postMessage({
+                type: 'commitsAppend',
+                commits: commits.map(toWireCommit),
+                hasMore: commits.length === batch
+            });
+        } catch (e) {
+            if (isAbortError(e)) { return; }
+            this.webview.postMessage({ type: 'commitsAppend', commits: [], hasMore: false });
+        } finally {
+            if (this.loadMoreCtrl === ctrl) { this.loadMoreCtrl = undefined; }
+        }
+    }
+
     private async sendDetail(hash: string): Promise<void> {
         this.detailCtrl?.abort();
         const ctrl = new AbortController();
@@ -251,6 +295,30 @@ export class GraphController {
         const git = await this.resolveGit();
         if (!git || ctrl.signal.aborted) { return; }
         try {
+            if (hash === 'UNCOMMITTED') {
+                const wt = await git.workingTreeStatus(ctrl.signal);
+                if (ctrl.signal.aborted) { return; }
+                this.webview.postMessage({
+                    type: 'detail',
+                    detail: {
+                        hash: 'UNCOMMITTED',
+                        parents: this.headHash ? [this.headHash] : [],
+                        author: 'You',
+                        email: '',
+                        committer: 'You',
+                        date: Math.floor(Date.now() / 1000),
+                        committerDate: Math.floor(Date.now() / 1000),
+                        refs: [],
+                        subject: 'Uncommitted Changes',
+                        body: `${wt.staged} staged, ${wt.unstaged} modified, ${wt.untracked} untracked`,
+                        files: wt.files,
+                        ago: 'working tree',
+                        dateText: 'Uncommitted working tree changes',
+                        isWorkingTree: true
+                    }
+                });
+                return;
+            }
             const d = await git.commitDetail(hash, ctrl.signal);
             if (ctrl.signal.aborted) { return; }
             this.webview.postMessage({
@@ -259,7 +327,6 @@ export class GraphController {
             });
         } catch (e) {
             if (isAbortError(e)) { return; }
-            // Commit vanished (e.g. reset while selected); the next reload fixes it.
         } finally {
             if (this.detailCtrl === ctrl) { this.detailCtrl = undefined; }
         }
@@ -271,6 +338,7 @@ export class GraphController {
             return this.reload();
         }
         if (msg.type === 'loadMore') { return this.loadMore(); }
+        if (msg.type === 'loadUntil' && msg.hash) { return this.loadUntil(msg.hash); }
         if (msg.type === 'select' && msg.hash) { return this.sendDetail(msg.hash); }
         if (msg.type === 'scope') {
             this.scope = msg.scope || undefined;
@@ -283,8 +351,6 @@ export class GraphController {
         if (msg.type === 'search') {
             const q = (msg.query ?? '').trim();
             const mode = msg.mode && VALID_SEARCH_MODES.has(msg.mode) ? msg.mode : 'grep';
-            // If user typed a hex commit hash prefix (7-40 hex chars) and hit Enter,
-            // resolve and jump straight to that commit when it exists.
             if (q && mode === 'grep' && /^[0-9a-f]{7,40}$/i.test(q)) {
                 const git = await this.resolveGit();
                 const resolved = git ? await git.resolveCommit(q) : undefined;
@@ -311,6 +377,15 @@ export class GraphController {
                 path: msg.path,
                 oldPath: msg.oldPath
             };
+            if (msg.hash === 'UNCOMMITTED') {
+                switch (msg.type === 'openFile' ? 'openDiff' : msg.action) {
+                    case 'openDiff': return actions.openWorkingTreeDiff(git, file);
+                    case 'openWorking': return actions.openWorkingFile(git, 'HEAD', file);
+                    case 'fileHistory': return actions.showFileHistory(git, file);
+                    case 'copyPath': return actions.copyPath(git, file);
+                }
+                return;
+            }
             switch (msg.type === 'openFile' ? 'openDiff' : msg.action) {
                 case 'openDiff': return actions.openFileDiff(git, msg.hash, file);
                 case 'openWorking': return actions.openWorkingFile(git, msg.hash, file);
@@ -334,8 +409,6 @@ export class GraphController {
     }
 
     private async onAction(git: Git, action: string, hash?: string, hashes: string[] = []): Promise<void> {
-        // Network operations go through the built-in git extension so its
-        // credential and remote handling is reused rather than reimplemented.
         const delegated: Record<string, string> = {
             fetch: 'git.fetch',
             pull: 'git.pull',
@@ -367,15 +440,18 @@ export class GraphController {
         }
         if (action === 'reflog') { return actions.showReflog(git); }
         if (action === 'stashPush') { return actions.stashPush(git); }
+        if (action === 'discardAll') { return actions.discardWorkingTreeChanges(git); }
+        if (action === 'undoLastCommit') { return actions.undoLastCommit(git); }
         if (action === 'squash') { return actions.squash(git, hashes); }
-        // Single-select posts a one-entry `hashes`, so drop needs no special case.
         if (action === 'drop') { return actions.drop(git, hashes); }
         if (action === 'compareCommits' && hashes.length === 2) {
             return actions.compareCommits(git, hashes[1], hashes[0]);
         }
         if (action === 'copyHashes') { return actions.copyHashes(hashes); }
+        if (action === 'copyPatch') { return actions.copyPatch(git, hashes); }
+        if (action === 'savePatch') { return actions.savePatch(git, hashes); }
 
-        if (!hash) {
+        if (!hash || hash === 'UNCOMMITTED') {
             vscode.window.showInformationMessage('Select a commit first.');
             return;
         }
@@ -385,6 +461,9 @@ export class GraphController {
             case 'branch': await actions.branchFrom(git, hash); return;
             case 'tag': await actions.tagAt(git, hash); return;
             case 'reword': await actions.reword(git, hash); return;
+            case 'fixup': await actions.fixupCommit(git, hash); return;
+            case 'moveUp': await actions.moveCommit(git, hash, 'up'); return;
+            case 'moveDown': await actions.moveCommit(git, hash, 'down'); return;
             case 'cherryPick': await actions.cherryPick(git, hash); return;
             case 'revert': await actions.revert(git, hash); return;
             case 'resetSoft': await actions.reset(git, hash, 'soft'); return;
