@@ -1,15 +1,15 @@
 # Capturing the demo images
 
-`README.md` and `MARKETPLACE.md` both have three image slots, commented out so
-nothing renders broken until the file exists. Each is marked `<!-- DEMO:name`.
-Drop the image into this folder, delete the two comment markers around that
-block in **both** files, and it appears.
+`README.md` and `MARKETPLACE.md` share five showcase image slots, all live for
+v0.8.0:
 
-| Slot | File | What it shows |
-| :--- | :--- | :--- |
-| `DEMO:panel` | `docs/demo-panel.png` | The whole panel — the one that sells it |
-| `DEMO:graph` | `docs/demo-squash.png` | Selecting commits and squashing them |
-| `DEMO:blame` | `docs/demo-blame.png` | The annotation column with a hover card |
+| Slot | File | Status | What it shows |
+| :--- | :--- | :--- | :--- |
+| `DEMO:panel` | `docs/demo-panel.png` | Live (v0.8.0) | Full GitStorm bottom panel inside a VS Code window frame |
+| `DEMO:uncommitted` | `docs/demo-uncommitted.png` | Live (v0.8.0) | Live Uncommitted changes row, search/Reflog toolbar, and `+add / -del` stats |
+| `DEMO:rewrite` | `docs/demo-rewrite-menu.png` | Live (v0.8.0) | Commit context menu (Reword, Fixup, Undo, Move Up/Down, Drop, Patch export) |
+| `DEMO:graph` | `docs/demo-squash.png` | Live (v0.8.0) | Multi-select Squash, Drop, Compare Selected Commits, and Patch export |
+| `DEMO:blame` | `docs/demo-blame.png` | Live (v0.8.0) | Blame annotation column with green-to-mauve age bands and 3-action hover card |
 
 Note that `docs/**` is excluded from the `.vsix`; the images are only ever
 fetched over HTTP, never shipped.
@@ -88,17 +88,20 @@ Capture the panel only, maximised so the whole graph is visible down to
 
 Set it up so one frame carries the whole story: click a commit,
 <kbd>Shift</kbd>+click a row or two down so several rows highlight, then
-right-click to open the menu on **Squash N Commits into One…**. The details pane
-on the right lists exactly which commits are selected, so the reader can see the
-selection, the action and its consequence at once.
+right-click to open the menu showing **Squash N Commits into One…**,
+**Drop N Commits…**, **Compare Selected Commits** (when 2 commits are
+selected), and patch export (**Copy as Patch** / **Save Patch to File…**).
+The details pane on the right lists exactly which commits are selected, so the
+reader can see the selection, the action and its consequence at once.
 
 ### `demo-blame.png` — annotations
 
 Open `src/auth/session.js` — its 26 lines were written by three different people
 across the demo history, so the column is not one name repeated. Run **Annotate
-with Git Blame** from the gutter context menu, then hover a line so its commit
-card is showing. Crop to the editor: the annotation column, the code, and the
-hover card.
+with Git Blame** from the gutter context menu so the green-to-mauve age bands
+show clearly, then hover a line so its commit card (**Show in Graph**,
+**Show Changes**, **Copy Hash**) is showing. Crop to the editor: the annotation
+column, the code, and the hover card.
 
 ## Before committing them
 

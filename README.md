@@ -17,11 +17,9 @@
   <img alt="Runtime dependencies: zero" src="https://img.shields.io/badge/runtime%20deps-0-brightgreen">
 </p>
 
-<!-- DEMO:panel — see docs/CAPTURE.md. Delete these two comment markers once docs/demo-panel.png exists.
 <p align="center">
   <img src="docs/demo-panel.png" alt="The GitStorm panel: commit graph, commit details and the repository tree" width="960">
 </p>
--->
 
 ---
 
@@ -61,11 +59,12 @@ code --install-extension Panterosa.git-storm
 
 ## Open it
 
-Three ways, whichever is closest to hand:
+Four ways, whichever is closest to hand:
 
 1. Click the **GitStorm icon** in the status bar (bottom left) — it toggles the panel.
 2. Click the **GitStorm** tab in the bottom panel, beside *Terminal* and *Problems*.
-3. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> → **`Git Storm: Show Commit Graph`**.
+3. Click the **GitStorm icon** in the **Source Control** title bar.
+4. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> → **`Git Storm: Show Commit Graph`**.
 
 The panel holds three views side by side: **Repository** (branches, remotes,
 tags, stashes), **Log** (the graph), and **File History**.
@@ -79,7 +78,11 @@ tags, stashes), **Log** (the graph), and **File History**.
 A coloured lane graph across every branch, tag and remote.
 
 <p align="center">
-  <img src="docs/demo-squash.png" alt="Two commits selected in the graph, with the context menu open on Squash 2 Commits into One" width="960">
+  <img src="docs/demo-uncommitted.png" alt="The GitStorm Log webview showing the live Uncommitted changes row, full-history search toolbar, Reflog button, and +add / -del line stats" width="960">
+</p>
+
+<p align="center">
+  <img src="docs/demo-squash.png" alt="Two commits selected in the graph, with the context menu open showing Squash 2 Commits into One, Drop 2 Commits, Compare Selected Commits, and Patch export" width="960">
 </p>
 
 
@@ -139,9 +142,10 @@ ref scopes the graph to it.
   PhpStorm's Annotate works. Each line sits on a band coloured by age, green for
   the newest commit in the file through to a muted mauve for the oldest, so what
   changed last is obvious without reading a single date and consecutive lines
-  from one commit read as one block. Hover a line and click its hash to jump
-  straight to that commit in the graph. That is the whole point: trace a line
-  back to the change that caused it.
+  from one commit read as one block. Hover a line for commit details and quick
+  actions to jump straight to that commit in the graph, open its changes, or
+  copy its hash. That is the whole point: trace a line back to the change that
+  caused it.
 - **Inline blame** — author, relative time and subject at the end of the line
   your cursor is on (cached per file for zero-latency cursor movement), with a
   rich hover card to jump to the graph, open commit changes, or copy the hash.
@@ -158,6 +162,10 @@ to diff it against your working copy.
 ---
 
 ## Rewriting history, safely — with zero stashing
+
+<p align="center">
+  <img src="docs/demo-rewrite-menu.png" alt="Right-click commit context menu showing Edit Commit Message, Fold Staged Changes into Commit (fixup), Undo Commit, Move Up/Down, Drop, and Patch export" width="960">
+</p>
 
 GitStorm rewrites history using Git's in-memory plumbing (`fast-import`,
 `merge-tree`, `read-tree`, `update-ref`) rather than checking files out onto
@@ -252,8 +260,9 @@ and Contributing sections the Marketplace provides for itself. **Do not run
 `vsce publish` directly**: it repackages from source without that flag and
 quietly ships this README instead. Keep the two files in step.
 
-The screenshot slots in both files are commented out until the images exist;
-[`docs/CAPTURE.md`](docs/CAPTURE.md) says what to capture and how.
+All five demo screenshots live in `docs/` and are active in both files;
+[`docs/CAPTURE.md`](docs/CAPTURE.md) documents each slot and how to capture
+fresh shots.
 
 `git` is invoked directly through `child_process`; historical file contents
 reach VS Code's own diff editor through a `gitstorm:` read-only content

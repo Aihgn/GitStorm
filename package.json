@@ -1,8 +1,8 @@
 {
   "name": "git-storm",
   "displayName": "Git Storm",
-  "description": "PhpStorm-style Git for VS Code: commit graph, branch manager, stashes, inline blame, file history. Free.",
-  "version": "0.8.0",
+  "description": "PhpStorm-style Git for VS Code: commit graph, zero-stash history rewrites, reflog, branch/stash manager, blame annotations & file history. Free.",
+  "version": "0.8.1",
   "publisher": "Panterosa",
   "license": "MIT",
   "icon": "media/icon.png",
